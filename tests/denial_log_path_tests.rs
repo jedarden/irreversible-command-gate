@@ -23,7 +23,17 @@ fn icg(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     cmd.output().expect("icg should run")
 }
 
-const RECORD: &str = r#"{"id":"denial-1","timestamp":"2026-09-07T04:10:49.885197245Z","pack_id":"git","pattern_id":"git-commit-without-pathspec","category":"guarded_operation","severity":"high","reason":"git commit without a pathspec can sweep unrelated staged changes into the commit.","denied_input":{"type":"Command","command":"<redacted>","segments":[]},"context":{"user":"coding","tool":"command"},"system_state":{"uptime_seconds":0.0,"release_ref":""}}"#;
+const RECORD_TEMPLATE: &str = r#"{"id":"denial-1","timestamp":"__STAMP__","pack_id":"git","pattern_id":"git-commit-without-pathspec","category":"guarded_operation","severity":"high","reason":"git commit without a pathspec can sweep unrelated staged changes into the commit.","denied_input":{"type":"Command","command":"<redacted>","segments":[]},"context":{"user":"coding","tool":"command"},"system_state":{"uptime_seconds":0.0,"release_ref":""}}"#;
+
+/// The fixture must sit inside the `--since 30d` readout window, so its
+/// timestamp is computed at runtime. A record stamped 2026-09-07 fell out of
+/// the window on 2026-10-07 and failed both readout tests below with an
+/// empty table (irrevers-f1ba7bd9).
+fn record_line() -> String {
+    let stamp = (chrono::Utc::now() - chrono::Duration::days(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    RECORD_TEMPLATE.replace("__STAMP__", &stamp)
+}
 
 /// The writer's default is the reader's default. One source of truth.
 #[test]
@@ -58,7 +68,7 @@ fn the_state_store_path_is_not_offered_as_a_denial_log() {
 fn status_reads_the_log_the_hook_writes() {
     let dir = tempdir().expect("tempdir");
     let log = dir.path().join("denials.jsonl");
-    fs::write(&log, format!("{RECORD}\n")).expect("write log");
+    fs::write(&log, format!("{}\n", record_line())).expect("write log");
 
     let output = icg(
         &["status", "--denials", "--since", "30d"],
@@ -77,7 +87,7 @@ fn status_reads_the_log_the_hook_writes() {
 fn pattern_summary_works_on_the_hooks_own_log() {
     let dir = tempdir().expect("tempdir");
     let log = dir.path().join("denials.jsonl");
-    fs::write(&log, format!("{RECORD}\n{RECORD}\n")).expect("write log");
+    fs::write(&log, format!("{}\n{}\n", record_line(), record_line())).expect("write log");
 
     let output = icg(
         &["status", "--denials", "--pattern-summary", "--since", "30d"],
