@@ -155,7 +155,7 @@ fi
 # the systemd gate does above.
 run scripts/check-doc-assets
 # The README's warm-cache latency claim, held up by a gate (the claim: p50
-# ~15–20 ms on the shipped 11-pack set; the record:
+# ~10–15 ms on the shipped 11-pack set; the record:
 # docs/notes/check-latency-benchmark.md). The gate builds the RELEASE
 # profile first — the profile the claim is about; a dev-profile binary
 # measures something else — then asserts every case's p50 under 50 ms:

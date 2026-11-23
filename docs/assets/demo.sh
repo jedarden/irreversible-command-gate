@@ -24,7 +24,7 @@
 # regenerate the GIF with the recipe below in the same change, so the README
 # keeps showing real output.
 #
-# Size of the committed asset: the GIF captured from the current release is 616005 bytes,
+# Size of the committed asset: the GIF captured from the current release is 618410 bytes,
 # and every capture so far has landed between 450 KB and 620 KB. A recapture
 # legitimately moves the exact number -- update this note with it in the same
 # commit -- but treat one far below that band as a suspect capture. A quick
@@ -99,5 +99,5 @@ demo 'git credential fill' 2
 demo_file 'image: ronaldraygun/armor:latest
 ' "'image: ronaldraygun/armor:latest'" 2
 
-printf '%s# ~15–20 ms per check. Nothing ran. Each verdict names the rule and the way forward.%s\n' "$DIM" "$RESET"
+printf '%s# ~10–15 ms per check. Nothing ran. Each verdict names the rule and the way forward.%s\n' "$DIM" "$RESET"
 sleep 3

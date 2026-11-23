@@ -644,7 +644,7 @@ icg status --denials --since 90d --pattern-summary
 ```
 
 There is no `icg benchmark`. To measure what the guard costs a tool call,
-time the real thing — a check costs ~15–20 ms on a warm cache on the
+time the real thing — a check costs ~10–15 ms on a warm cache on the
 reference environment, and the number you want is your own hardware's:
 
 ```bash
@@ -1069,7 +1069,7 @@ Measure it rather than trusting a number from this page:
 time (for _ in $(seq 100); do icg check --command "git status" >/dev/null; done)
 ```
 
-A check costs ~15–20 ms on a warm page cache on the reference environment
+A check costs ~10–15 ms on a warm page cache on the reference environment
 (benchmark record:
 [check-latency-benchmark.md](../notes/check-latency-benchmark.md)). If it is
 well above that, the cause is almost always one of:
