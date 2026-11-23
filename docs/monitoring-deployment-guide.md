@@ -281,6 +281,15 @@ confidence interval or a release-level anomaly test. The high-deny-rate alert
 is an operational prompt to inspect the durable release evidence; poison-pill
 rollback uses the separate per-release baseline shown by `icg telemetry status`.
 
+Operational telemetry commits serialize the complete read-modify-write transaction
+across processes. A caller's pending evaluations, rule-counter increments, and
+bypass events are applied to the latest stored state before atomic replacement;
+loading an older snapshot cannot discard another caller's committed updates.
+The evaluation window and bypass history retain their configured bounds.
+`icg telemetry configure` preserves retained evaluation timestamps, health,
+rule counters, and rollback cooldown state; shrinking the window keeps its most
+recently committed evaluations.
+
 Use the checked-in integration assets:
 
 - `monitoring/prometheus/scrape.yml` — scrape job for the monitor.

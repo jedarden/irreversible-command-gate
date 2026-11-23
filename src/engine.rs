@@ -658,9 +658,17 @@ struct LexContext {
     word: String,
     /// Whether `word` holds content (or an open quote) worth emitting.
     word_started: bool,
-    /// Heredoc redirections seen on the current line, in order. Their bodies
-    /// are literal text and are consumed -- not lexed -- when the line ends.
-    pending_heredocs: Vec<(String, bool)>,
+    /// Heredocs pending on this line: delimiter, tab stripping, expansion.
+    /// Only command substitutions in expanding bodies are inspected.
+    pending_heredocs: Vec<(String, bool, bool)>,
+    /// Whether an argument used quoting (digits in quotes are not an IO number).
+    word_quoted: bool,
+    /// Descriptor destinations: true means contained, false means transcript-visible.
+    output_fds: HashMap<u32, bool>,
+    /// Preserve redirection text for existing noncredential regex consumers.
+    redirect_words: Vec<String>,
+    captured_stdout: bool,
+    inherited_assignment_word: bool,
     /// Unquoted `(` grouping depth. A `)` closes the substitution only when
     /// this is zero, so the paren that ends `$( (rm -rf /) )` closes the
     /// subshell grouping, not the substitution.
@@ -671,14 +679,40 @@ fn finish_word_ctx(ctx: &mut LexContext) {
     if ctx.word_started {
         ctx.command.push(std::mem::take(&mut ctx.word));
         ctx.word_started = false;
+        ctx.word_quoted = false;
     }
 }
 
-fn finish_command_ctx(commands: &mut Vec<Vec<String>>, ctx: &mut LexContext) {
+fn finish_command_ctx(commands: &mut Vec<(Vec<String>, bool)>, ctx: &mut LexContext) {
     finish_word_ctx(ctx);
     if !ctx.command.is_empty() {
-        commands.push(std::mem::take(&mut ctx.command));
+        ctx.command.append(&mut ctx.redirect_words);
+        // Preserve the known general assignment lexer boundary, but attribute
+        // direct credential captures so an explicit 1>&2 cannot leak unnoticed.
+        if ctx.inherited_assignment_word
+            && ctx.command.get(1).map(String::as_str) == Some("credential")
+            && ctx.command.get(2).map(String::as_str) == Some("fill")
+        {
+            if let Some((name, executable)) = ctx.command[0].split_once('=') {
+                if is_env_assignment_prefix(&format!("{name}="))
+                    && executable_basename(executable) == "git"
+                {
+                    ctx.command[0] = executable.to_string();
+                }
+            }
+        }
+        let contained = ctx
+            .output_fds
+            .get(&1)
+            .copied()
+            .unwrap_or(ctx.captured_stdout);
+        commands.push((std::mem::take(&mut ctx.command), contained));
     }
+    // A redirection-only command changes its own descriptors, not those of
+    // the command after a separator.
+    ctx.output_fds.clear();
+    ctx.redirect_words.clear();
+    ctx.inherited_assignment_word = false;
 }
 
 /// Open a command-substitution context on `$(`.
@@ -691,9 +725,13 @@ fn finish_command_ctx(commands: &mut Vec<Vec<String>>, ctx: &mut LexContext) {
 /// captured-credential-fill allowance working. Any other interior word starts
 /// clean, because a substitution mid-word still *runs* its commands: the
 /// shell executes `rm` in `a$(rm -rf /)` even though the output concatenates.
-fn open_substitution(stack: &mut Vec<LexContext>, outer: &LexContext) -> LexContext {
+fn open_substitution(
+    stack: &mut Vec<LexContext>,
+    outer: &LexContext,
+    allow_assignment: bool,
+) -> LexContext {
     stack.push(outer.clone());
-    let inherits_assignment = is_env_assignment_prefix(&outer.word);
+    let inherits_assignment = allow_assignment && is_env_assignment_prefix(&outer.word);
     LexContext {
         word: if inherits_assignment {
             outer.word.clone()
@@ -701,13 +739,19 @@ fn open_substitution(stack: &mut Vec<LexContext>, outer: &LexContext) -> LexCont
             String::new()
         },
         word_started: inherits_assignment,
+        captured_stdout: inherits_assignment
+            && outer.command.iter().all(|word| {
+                word.split_once('=')
+                    .is_some_and(|(name, _)| is_env_assignment_prefix(&format!("{name}=")))
+            }),
+        inherited_assignment_word: inherits_assignment,
         ..Default::default()
     }
 }
 
 /// Close the innermost command-substitution context on an unquoted `)`.
 fn close_substitution(
-    commands: &mut Vec<Vec<String>>,
+    commands: &mut Vec<(Vec<String>, bool)>,
     stack: &mut Vec<LexContext>,
     ctx: &mut LexContext,
 ) {
@@ -790,11 +834,25 @@ fn consume_arithmetic(
 /// pack dispatch whether they are written directly or inside a substitution;
 /// before nesting existed, every command inside `$( )` was invisible.
 fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
+    lex_shell_commands_with_output(input)
+        .into_iter()
+        .map(|(words, _)| words)
+        .collect()
+}
+
+fn lex_shell_commands_with_output(input: &str) -> Vec<(Vec<String>, bool)> {
+    lex_shell_context(input, false)
+}
+
+fn lex_shell_context(input: &str, heredoc: bool) -> Vec<(Vec<String>, bool)> {
     let mut commands = Vec::new();
     // Contexts surrounding the one being lexed, outermost first. Empty when
     // the current context is the top level.
     let mut stack: Vec<LexContext> = Vec::new();
-    let mut ctx = LexContext::default();
+    let mut ctx = LexContext {
+        quote: heredoc.then_some('"'),
+        ..Default::default()
+    };
 
     let mut chars = input.chars().peekable();
     while let Some(character) = chars.next() {
@@ -810,7 +868,7 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
         }
 
         if let Some(active_quote) = ctx.quote {
-            if character == active_quote {
+            if character == active_quote && !(heredoc && stack.is_empty()) {
                 ctx.quote = None;
                 ctx.word_started = true;
             } else if active_quote == '"' && character == '\\' {
@@ -835,7 +893,8 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
                 // while the interior lexes as commands. Consume the paren so
                 // the nested context cannot mistake it for a grouping `(`.
                 chars.next();
-                ctx = open_substitution(&mut stack, &ctx);
+                let allow_assignment = !(heredoc && stack.is_empty());
+                ctx = open_substitution(&mut stack, &ctx, allow_assignment);
             } else {
                 ctx.word.push(character);
                 ctx.word_started = true;
@@ -855,14 +914,11 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
                     // this same paren as a grouping `(` inside it, so the
                     // substitution's closing `)` would never pop.
                     chars.next();
-                    ctx = open_substitution(&mut stack, &ctx);
+                    ctx = open_substitution(&mut stack, &ctx, true);
                 }
             }
-            // A heredoc body is literal text, not shell. Without this the
-            // lexer treats an apostrophe in the body as an opening quote that
-            // never closes, swallows the rest of the input into one word, and
-            // emits no executable token afterwards -- which silently skips
-            // every command-mode pack for the remainder of the command.
+            // Consume heredoc prose separately from ordinary command syntax;
+            // its quotes cannot swallow commands after the terminator.
             '<' if chars.peek() == Some(&'<') => {
                 chars.next();
                 if chars.peek() == Some(&'<') {
@@ -881,13 +937,14 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
                 while matches!(chars.peek(), Some(' ' | '\t')) {
                     chars.next();
                 }
-                let delimiter = read_heredoc_delimiter(&mut chars);
+                let (delimiter, expands) = read_heredoc_delimiter(&mut chars);
                 if !delimiter.is_empty() {
-                    ctx.pending_heredocs.push((delimiter, strip_tabs));
+                    ctx.pending_heredocs.push((delimiter, strip_tabs, expands));
                 }
                 finish_word_ctx(&mut ctx);
             }
             '\'' | '"' => {
+                ctx.word_quoted = true;
                 ctx.quote = Some(character);
                 ctx.word_started = true;
             }
@@ -896,9 +953,34 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
                 finish_command_ctx(&mut commands, &mut ctx);
                 // The bodies begin on the line after the redirection, in the
                 // order the redirections appeared.
-                for (delimiter, strip_tabs) in std::mem::take(&mut ctx.pending_heredocs) {
-                    consume_heredoc_body(&mut chars, &delimiter, strip_tabs);
+                for (delimiter, strip_tabs, expands) in std::mem::take(&mut ctx.pending_heredocs) {
+                    let body = consume_heredoc_body(&mut chars, &delimiter, strip_tabs);
+                    if expands {
+                        // Quotes in expanding heredoc prose are literal; inside
+                        // a substitution its own shell quoting applies normally.
+                        commands.extend(lex_shell_context(&body, true));
+                    }
                 }
+            }
+            '>' => {
+                let fd = if !ctx.word_quoted
+                    && !ctx.word.is_empty()
+                    && ctx.word.chars().all(|c| c.is_ascii_digit())
+                {
+                    let fd = ctx.word.parse::<u32>().unwrap_or(1);
+                    ctx.word.clear();
+                    ctx.word_started = false;
+                    fd
+                } else {
+                    finish_word_ctx(&mut ctx);
+                    1
+                };
+                read_output_redirect(&mut chars, &mut ctx, &mut commands, fd, false);
+            }
+            '&' if chars.peek() == Some(&'>') => {
+                chars.next();
+                finish_word_ctx(&mut ctx);
+                read_output_redirect(&mut chars, &mut ctx, &mut commands, 1, true);
             }
             character if character.is_whitespace() => {
                 finish_word_ctx(&mut ctx);
@@ -909,20 +991,18 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
                 // delimiter and therefore yields no empty command.
                 finish_command_ctx(&mut commands, &mut ctx);
             }
-            '(' if !stack.is_empty() => {
-                // A grouping subshell inside a substitution: the paren is a
-                // shell operator and a word boundary, and its matching `)`
-                // must decrement the grouping instead of closing the
-                // substitution. `(` is an ordinary character at top level,
-                // where there is no context to break.
-                finish_word_ctx(&mut ctx);
+            '(' => {
+                // Grouping parentheses are command boundaries at top level
+                // too. Within $(), grouping depth distinguishes their closing
+                // parenthesis from the substitution's own terminator.
+                finish_command_ctx(&mut commands, &mut ctx);
                 ctx.grouping_depth += 1;
             }
-            ')' if !stack.is_empty() => {
+            ')' => {
                 if ctx.grouping_depth > 0 {
-                    finish_word_ctx(&mut ctx);
+                    finish_command_ctx(&mut commands, &mut ctx);
                     ctx.grouping_depth -= 1;
-                } else {
+                } else if !stack.is_empty() {
                     close_substitution(&mut commands, &mut stack, &mut ctx);
                 }
             }
@@ -943,11 +1023,15 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
     // An unterminated substitution never sees its `)`. Flush innermost-first
     // so a truncated `$(bao kv destroy ...` still reaches pack dispatch --
     // the conservative reading, mirroring the unterminated-heredoc stance.
-    finish_command_ctx(&mut commands, &mut ctx);
+    if !(heredoc && stack.is_empty()) {
+        finish_command_ctx(&mut commands, &mut ctx);
+    }
     while let Some(mut outer) = stack.pop() {
         // A heredoc still pending inside the truncated substitution has no
         // body to consume; dropping it mirrors a trailing redirection.
-        finish_command_ctx(&mut commands, &mut outer);
+        if !(heredoc && stack.is_empty()) {
+            finish_command_ctx(&mut commands, &mut outer);
+        }
     }
 
     commands
@@ -957,33 +1041,214 @@ fn lex_shell_commands(input: &str) -> Vec<Vec<String>> {
 ///
 /// Quoting the delimiter suppresses expansion in the body; it does not change
 /// where the body ends, so both forms yield the same terminator text.
-fn read_heredoc_delimiter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_heredoc_delimiter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (String, bool) {
     let mut delimiter = String::new();
-    match chars.peek().copied() {
-        Some(quote @ ('\'' | '"')) => {
-            chars.next();
-            for character in chars.by_ref() {
-                if character == quote {
-                    break;
-                }
-                delimiter.push(character);
-            }
+    let mut quote = None;
+    let mut expands = true;
+    let mut ansi_quote = false;
+    while let Some(&character) = chars.peek() {
+        if quote.is_none()
+            && (character.is_whitespace() || matches!(character, ';' | '&' | '|' | '<' | '>' | ')'))
+        {
+            break;
         }
-        _ => {
-            while let Some(&character) = chars.peek() {
-                if character.is_whitespace() || matches!(character, ';' | '&' | '|' | '<' | '>') {
-                    break;
+        chars.next();
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+                ansi_quote = false;
+            } else if active == '\'' && ansi_quote && character == '\\' {
+                delimiter.push_str(&read_ansi_delimiter_escape(chars));
+            } else if active == '"'
+                && character == '\\'
+                && matches!(chars.peek(), Some('"' | '\\' | '$' | '`'))
+            {
+                if let Some(next) = chars.next() {
+                    delimiter.push(next);
                 }
+            } else {
                 delimiter.push(character);
-                chars.next();
             }
+        } else if character == '$' && matches!(chars.peek(), Some('\'' | '"')) {
+            expands = false;
+            ansi_quote = chars.peek() == Some(&'\'');
+        } else if matches!(character, '\'' | '"') {
+            expands = false;
+            quote = Some(character);
+        } else if character == '\\' {
+            expands = false;
+            if let Some(next) = chars.next() {
+                delimiter.push(next);
+            }
+        } else {
+            delimiter.push(character);
         }
     }
-    delimiter
+    (delimiter, expands)
 }
 
-/// Consume a heredoc body without lexing it, stopping after the line that is
-/// exactly the terminator.
+/// Decode bounded ANSI-C quote escapes in a heredoc delimiter. This performs
+/// quote removal only, never expansion or command execution.
+fn read_ansi_delimiter_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let Some(c) = chars.next() else {
+        return "\\".to_string();
+    };
+    let simple = match c {
+        'a' => Some('\u{7}'),
+        'b' => Some('\u{8}'),
+        'e' | 'E' => Some('\u{1b}'),
+        'f' => Some('\u{c}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\u{b}'),
+        '\\' | '\'' | '"' => Some(c),
+        _ => None,
+    };
+    if let Some(c) = simple {
+        return c.to_string();
+    }
+    let (radix, limit, mut digits) = match c {
+        'x' => (16, 2, String::new()),
+        'u' => (16, 4, String::new()),
+        'U' => (16, 8, String::new()),
+        '0'..='7' => (8, 3, c.to_string()),
+        _ => return format!("\\{c}"),
+    };
+    while digits.len() < limit && chars.peek().is_some_and(|next| next.is_digit(radix)) {
+        digits.push(chars.next().expect("peeked delimiter digit"));
+    }
+    u32::from_str_radix(&digits, radix)
+        .ok()
+        .and_then(char::from_u32)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| format!("\\{c}{digits}"))
+}
+
+/// Recognize output handles lexically, without opening targets or resolving
+/// symlinks. Repeated separators, dot segments and proc descriptor aliases
+/// must not turn a visible output handle into an apparent regular file.
+fn visible_output_path(target: &str) -> bool {
+    let mut normalized = PathBuf::new();
+    for component in Path::new(target).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    let target = normalized.to_string_lossy();
+    matches!(
+        target.as_ref(),
+        "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "/dev/console"
+    ) || target.starts_with("/dev/fd/")
+        || target.starts_with("/dev/pts/")
+        || (target.starts_with("/proc/") && target.contains("/fd/"))
+}
+
+/// Follow descriptor copies in source order. Merely redirecting stderr does
+/// not contain stdout, and copying stdout before/after a file redirect differs.
+fn read_output_redirect(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ctx: &mut LexContext,
+    commands: &mut Vec<(Vec<String>, bool)>,
+    fd: u32,
+    both: bool,
+) {
+    let append = chars.peek() == Some(&'>');
+    if append {
+        chars.next();
+    }
+    let duplicate = chars.peek() == Some(&'&');
+    if duplicate {
+        chars.next();
+    }
+    while matches!(chars.peek(), Some(' ' | '\t')) {
+        chars.next();
+    }
+    let mut target = String::new();
+    let mut raw_target = String::new();
+    let mut quote = None;
+    let mut dynamic = false;
+    while let Some(&c) = chars.peek() {
+        if quote.is_none()
+            && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')'))
+        {
+            break;
+        }
+        chars.next();
+        raw_target.push(c);
+        if let Some(active) = quote {
+            if c == active {
+                quote = None;
+            } else if c == '\\' && active == '"' {
+                if let Some(next) = chars.next() {
+                    raw_target.push(next);
+                    target.push(next);
+                }
+            } else {
+                dynamic |= active == '"' && matches!(c, '$' | '`');
+                target.push(c);
+            }
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '\\' {
+            if let Some(next) = chars.next() {
+                raw_target.push(next);
+                target.push(next);
+            }
+        } else {
+            dynamic |= matches!(c, '$' | '`');
+            target.push(c);
+        }
+    }
+    if raw_target.contains("$(") {
+        // A filename operand can itself run substitutions. Reuse the same
+        // lexer with a harmless synthetic command to keep its quotes and
+        // escapes intact; the synthetic token never matches a tool pack.
+        commands.extend(lex_shell_commands_with_output(&format!(": {raw_target}")));
+    }
+    let contained = if duplicate {
+        if target == "-" {
+            true
+        } else {
+            target
+                .parse::<u32>()
+                .ok()
+                .map(|other| {
+                    ctx.output_fds
+                        .get(&other)
+                        .copied()
+                        .unwrap_or(other == 1 && ctx.captured_stdout)
+                })
+                .unwrap_or(false)
+        }
+    } else {
+        !dynamic && quote.is_none() && !target.is_empty() && !visible_output_path(&target)
+    };
+    let descriptor = if both {
+        "&".to_string()
+    } else if fd == 1 {
+        String::new()
+    } else {
+        fd.to_string()
+    };
+    let operator = format!(
+        "{descriptor}{}{}",
+        if append { ">>" } else { ">" },
+        if duplicate { "&" } else { "" }
+    );
+    ctx.redirect_words.extend([operator, target]);
+    ctx.output_fds.insert(fd, contained);
+    if both {
+        ctx.output_fds.insert(2, contained);
+    }
+}
+
+/// Collect heredoc prose through the exact terminator. The caller inspects
+/// substitutions only when the delimiter permits expansion.
 ///
 /// A line merely containing the terminator does not end the body. An
 /// unterminated heredoc is malformed shell; consuming to end of input is the
@@ -993,10 +1258,11 @@ fn consume_heredoc_body(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     delimiter: &str,
     strip_tabs: bool,
-) {
+) -> String {
+    let mut body = String::new();
     loop {
         if chars.peek().is_none() {
-            return;
+            return body;
         }
         let mut line = String::new();
         for character in chars.by_ref() {
@@ -1011,8 +1277,10 @@ fn consume_heredoc_body(
             line.as_str()
         };
         if candidate == delimiter {
-            return;
+            return body;
         }
+        body.push_str(candidate);
+        body.push('\n');
     }
 }
 
@@ -1034,6 +1302,151 @@ fn render_command_word(word: &str) -> String {
     } else {
         word.to_string()
     }
+}
+
+/// Executable replacements must quote every shell metacharacter, including
+/// punctuation that is harmless for regex matching but active in a shell.
+fn quote_shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+fn known_push_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--all"
+            | "--branches"
+            | "--prune"
+            | "--mirror"
+            | "--dry-run"
+            | "-n"
+            | "--porcelain"
+            | "--delete"
+            | "-d"
+            | "--tags"
+            | "--follow-tags"
+            | "--atomic"
+            | "--no-atomic"
+            | "--signed"
+            | "--no-signed"
+            | "--verify"
+            | "--no-verify"
+            | "--force-if-includes"
+            | "--no-force-if-includes"
+            | "--set-upstream"
+            | "-u"
+            | "--thin"
+            | "--no-thin"
+            | "--ipv4"
+            | "-4"
+            | "--ipv6"
+            | "-6"
+            | "--progress"
+            | "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "--no-recurse-submodules"
+    ) || [
+        "--push-option=",
+        "--repo=",
+        "--receive-pack=",
+        "--exec=",
+        "--recurse-submodules=",
+        "--signed=",
+        "-o",
+    ]
+    .iter()
+    .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len())
+}
+
+/// A deliberately bounded source map for rewrites. Complex expansions,
+/// redirections and grouping are denied rather than reconstructed. Separators
+/// and all original word spelling remain in the source; only proven option
+/// spans are removed.
+fn shell_word_spans(input: &str) -> Option<Vec<Vec<(String, usize, usize)>>> {
+    let mut segments = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, c) in input.char_indices() {
+        if escaped {
+            if c == '\n' {
+                return None;
+            }
+            word.push(c);
+            escaped = false;
+            continue;
+        }
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        if c == '\\' {
+            start.get_or_insert(index);
+            // Double-quote escapes have different rules; decline the rare
+            // ambiguous form rather than changing an argument.
+            if quote == Some('"') {
+                return None;
+            }
+            escaped = true;
+            continue;
+        }
+        if quote == Some('"') {
+            if matches!(c, '$' | '`') {
+                return None;
+            }
+            if c == '"' {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        if matches!(
+            c,
+            '$' | '`' | '(' | ')' | '<' | '>' | '#' | '{' | '}' | '*' | '?' | '[' | '~'
+        ) {
+            return None;
+        }
+        if matches!(c, '\'' | '"') {
+            start.get_or_insert(index);
+            quote = Some(c);
+        } else if c.is_whitespace() || matches!(c, ';' | '&' | '|') {
+            if let Some(begin) = start.take() {
+                words.push((std::mem::take(&mut word), begin, index));
+            }
+            if (c == '\n' || matches!(c, ';' | '&' | '|')) && !words.is_empty() {
+                segments.push(std::mem::take(&mut words));
+            }
+        } else {
+            start.get_or_insert(index);
+            word.push(c);
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    if let Some(begin) = start {
+        words.push((word, begin, input.len()));
+    }
+    if !words.is_empty() {
+        segments.push(words);
+    }
+    Some(segments)
 }
 
 fn render_command(token: &CommandToken) -> String {
@@ -1303,12 +1716,13 @@ fn shell_payload_operand(args: &[String]) -> Option<ShellPayload> {
 /// payload because sudo was already unwrapped, and a payload of
 /// `timeout 30 kubectl …` is itself prefix-stripped by the recursive
 /// `command_token_from_words`.
-fn expand_shell_payload_tokens(
+fn expand_shell_payload_tokens_with_output(
     token: CommandToken,
+    contained: bool,
     env_assign_pattern: &Regex,
     ignored_prefixes: &[String],
     depth: usize,
-) -> Vec<CommandToken> {
+) -> Vec<(CommandToken, bool)> {
     let payload = if depth < SHELL_PAYLOAD_MAX_DEPTH
         && SHELL_PAYLOAD_BASENAMES.contains(&token.executable.as_str())
     {
@@ -1321,14 +1735,15 @@ fn expand_shell_payload_tokens(
         None
     };
     let Some(payload) = payload else {
-        return vec![token];
+        return vec![(token, contained)];
     };
 
-    let mut expanded = vec![token];
-    for words in lex_shell_commands(&payload) {
+    let mut expanded = vec![(token, contained)];
+    for (words, inner_contained) in lex_shell_commands_with_output(&payload) {
         if let Some(inner) = command_token_from_words(words, env_assign_pattern, ignored_prefixes) {
-            expanded.extend(expand_shell_payload_tokens(
+            expanded.extend(expand_shell_payload_tokens_with_output(
                 inner,
+                inner_contained,
                 env_assign_pattern,
                 ignored_prefixes,
                 depth + 1,
@@ -2123,46 +2538,37 @@ impl Engine {
     /// the input, plus the tokens a `sh -c` payload contributes after its
     /// shell token.
     pub fn segment_command(&self, source: &CommandSource) -> Vec<CommandToken> {
+        self.segment_command_with_output(source)
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect()
+    }
+
+    fn segment_command_with_output(&self, source: &CommandSource) -> Vec<(CommandToken, bool)> {
         let Some(env_assign_pattern) = &self.env_assign_pattern else {
             return vec![];
         };
-
-        match source {
-            CommandSource::Hook(command) => lex_shell_commands(command)
-                .into_iter()
-                .filter_map(|words| {
-                    command_token_from_words(words, env_assign_pattern, &self.ignored_prefixes)
-                })
-                .flat_map(|token| {
-                    expand_shell_payload_tokens(
-                        token,
-                        env_assign_pattern,
-                        &self.ignored_prefixes,
-                        0,
-                    )
-                })
-                .collect(),
-            // argv has already gone through the operating system's argument
-            // parsing. Do not join it and lex again: an argument such as
-            // `--message=a;b` is data, not a second shell command. The one
-            // exception is the operand of a `sh -c`-style invocation: that
-            // argument is not data, it is the command line the shell itself
-            // will lex, so it is lexed on its own without ever joining argv.
-            CommandSource::Argv(argv) => {
-                command_token_from_words(argv.clone(), env_assign_pattern, &self.ignored_prefixes)
-                    .map(|token| {
-                        expand_shell_payload_tokens(
-                            token,
-                            env_assign_pattern,
-                            &self.ignored_prefixes,
-                            0,
-                        )
-                    })
-                    .into_iter()
-                    .flatten()
-                    .collect()
-            }
-        }
+        let commands = match source {
+            CommandSource::Hook(command) => lex_shell_commands_with_output(command),
+            // argv metacharacters are data. Only shell -c operands are lexed.
+            CommandSource::Argv(argv) => vec![(argv.clone(), false)],
+        };
+        commands
+            .into_iter()
+            .filter_map(|(words, contained)| {
+                command_token_from_words(words, env_assign_pattern, &self.ignored_prefixes)
+                    .map(|token| (token, contained))
+            })
+            .flat_map(|(token, contained)| {
+                expand_shell_payload_tokens_with_output(
+                    token,
+                    contained,
+                    env_assign_pattern,
+                    &self.ignored_prefixes,
+                    0,
+                )
+            })
+            .collect()
     }
 
     /// Get all unique executable basenames from a command source
@@ -2335,6 +2741,10 @@ impl Engine {
     }
 
     fn evaluate_token_inner(&self, token: &CommandToken) -> CheckResult {
+        self.evaluate_token_with_output(token, false)
+    }
+
+    fn evaluate_token_with_output(&self, token: &CommandToken, contained: bool) -> CheckResult {
         if self.should_fail_open() {
             return if self.should_fail_closed() {
                 CheckResult::Denied {
@@ -2379,7 +2789,7 @@ impl Engine {
 
             // Check safe_patterns first - if any match, skip this pack entirely
             let safe_match = pack.safe_patterns.iter().find_map(|pattern| {
-                match self.pattern_matches_command(pattern, &full_command) {
+                match self.pattern_matches_command_with_output(pattern, &full_command, contained) {
                     Ok(true) => Some(Ok(true)),
                     Ok(false) => None,
                     Err(()) => Some(Err(())),
@@ -2414,8 +2824,19 @@ impl Engine {
 
                 if matches {
                     // Pattern matched - convert to CheckResult
+                    let rewrite_source = if guarded_pattern.redirect.rewrite_template.as_deref()
+                        == Some("{command_without_force}")
+                    {
+                        std::iter::once(token.executable.as_str())
+                            .chain(token.args.iter().map(String::as_str))
+                            .map(quote_shell_word)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        full_command.clone()
+                    };
                     let pattern_result =
-                        self.guarded_pattern_to_result(guarded_pattern, pack_id, &full_command);
+                        self.guarded_pattern_to_result(guarded_pattern, pack_id, &rewrite_source);
 
                     // Return immediately if this is a deny (most severe)
                     if matches!(pattern_result, CheckResult::Denied { .. }) {
@@ -2539,15 +2960,15 @@ impl Engine {
 
         for (pack_id, pack) in &self.packs {
             if pack.tool_keywords.is_empty() {
-                dispatched.insert((pack_id.clone(), full_command.clone()));
+                dispatched.insert((pack_id.clone(), full_command.clone(), false));
             }
         }
 
-        for token in self.segment_command(source) {
+        for (token, contained) in self.segment_command_with_output(source) {
             let command = render_command(&token);
             if let Some(pack_ids) = self.keyword_index.get(&token.executable) {
                 for pack_id in pack_ids {
-                    dispatched.insert((pack_id.clone(), command.clone()));
+                    dispatched.insert((pack_id.clone(), command.clone(), contained));
                 }
             }
         }
@@ -2559,7 +2980,7 @@ impl Engine {
             trace.push_str("Pack dispatched: none\n");
         }
 
-        for (pack_id, command) in dispatched {
+        for (pack_id, command, contained) in dispatched {
             let Some(pack) = self.packs.get(&pack_id) else {
                 continue;
             };
@@ -2571,7 +2992,7 @@ impl Engine {
             }
             for pattern in &pack.safe_patterns {
                 let matched = self
-                    .pattern_matches_command(pattern, &command)
+                    .pattern_matches_command_with_output(pattern, &command, contained)
                     .unwrap_or(false);
                 let status = if matched { "MATCH" } else { "NO MATCH" };
                 let _ = writeln!(
@@ -2669,7 +3090,7 @@ impl Engine {
         }
 
         // Then proceed with token-based evaluation for basename-dispatched packs
-        let tokens = self.segment_command(source);
+        let tokens = self.segment_command_with_output(source);
 
         if tokens.is_empty() {
             return unconditional_result;
@@ -2677,8 +3098,8 @@ impl Engine {
 
         let mut result = unconditional_result;
 
-        for token in &tokens {
-            let token_result = self.evaluate_token_inner(token);
+        for (token, contained) in &tokens {
+            let token_result = self.evaluate_token_with_output(token, *contained);
             result = self.most_severe_result(result, token_result);
 
             // Early exit on deny
@@ -2687,7 +3108,60 @@ impl Engine {
             }
         }
 
+        if let CheckResult::Rewrite {
+            reason,
+            pack_id,
+            pattern_id,
+            ..
+        } = &result
+        {
+            let force_template = self
+                .packs
+                .get(pack_id)
+                .and_then(|pack| {
+                    pack.guarded_patterns
+                        .iter()
+                        .find(|pattern| &pattern.id == pattern_id)
+                })
+                .and_then(|pattern| pattern.redirect.rewrite_template.as_deref())
+                == Some("{command_without_force}");
+            if force_template {
+                let command = match source {
+                    CommandSource::Hook(command) => command.clone(),
+                    CommandSource::Argv(argv) => argv
+                        .iter()
+                        .map(|word| quote_shell_word(word))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
+                return match self.strip_git_force_flags(&command) {
+                    Some(rewrite) => CheckResult::Rewrite { reason: reason.clone(), rewrite, pack_id: pack_id.clone(), pattern_id: pattern_id.clone() },
+                    None => CheckResult::Denied {
+                        reason: "Cannot prove a force-push rewrite preserves this shell command. Remove --force/-f/--force-with-lease from the git push options yourself, preserving its working directory, wrappers, quotes and other commands, then retry.".to_string(),
+                        pack_id: pack_id.clone(), pattern_id: pattern_id.clone(), matched_path: None,
+                    },
+                };
+            }
+        }
         result
+    }
+
+    fn pattern_matches_command_with_output(
+        &self,
+        pattern: &crate::rule_pack::Pattern,
+        command: &str,
+        contained: bool,
+    ) -> std::result::Result<bool, ()> {
+        if matches!(&pattern.check, crate::rule_pack::Check::Predicate { predicate_name, .. }
+            if predicate_name == "git_credential_stdout_redirected")
+        {
+            return Ok(contained
+                && command
+                    .split_whitespace()
+                    .take(3)
+                    .eq(["git", "credential", "fill"]));
+        }
+        self.pattern_matches_command(pattern, command)
     }
 
     /// Check if a pattern matches a command string
@@ -2880,6 +3354,14 @@ impl Engine {
                 matched_path: None,
             },
             crate::rule_pack::Channel::UpdatedInput => {
+                if pattern.redirect.rewrite_template.as_deref() == Some("{command_without_force}")
+                    && self.strip_git_force_flags(command).is_none()
+                {
+                    return CheckResult::Denied {
+                        reason: "Cannot prove a force-push rewrite preserves this command. Remove --force/-f/--force-with-lease from the git push options yourself, keeping all other arguments and shell context, then retry.".to_string(),
+                        pack_id: pack_id.to_string(), pattern_id: pattern.id.clone(), matched_path: None,
+                    };
+                }
                 let rewrite = self
                     .render_command_rewrite(pattern.redirect.rewrite_template.as_deref(), command);
                 CheckResult::Rewrite {
@@ -2907,48 +3389,77 @@ impl Engine {
     /// the same safe argv decision.
     fn render_command_rewrite(&self, template: Option<&str>, command: &str) -> String {
         match template {
-            Some("{command_without_force}") => self.strip_git_force_flags(command),
+            Some("{command_without_force}") => self
+                .strip_git_force_flags(command)
+                .unwrap_or_else(|| command.to_string()),
             Some(template) => template.to_string(),
             None => command.to_string(),
         }
     }
 
-    fn strip_git_force_flags(&self, command: &str) -> String {
-        let source = CommandSource::Hook(command.to_string());
-        let tokens = self.segment_command(&source);
-        let Some(token) = tokens.first() else {
-            return command.to_string();
-        };
-
-        if tokens.len() != 1
-            || token.executable != "git"
-            || token.args.first().map(String::as_str) != Some("push")
-        {
-            return command.to_string();
-        }
-
-        let mut options_ended = false;
-        let args = token
-            .args
-            .iter()
-            .filter(|arg| {
-                let is_force_flag = !options_ended
-                    && (arg.as_str() == "--force"
-                        || arg.as_str() == "-f"
-                        || arg.as_str() == "--force-with-lease"
-                        || arg.starts_with("--force-with-lease="));
-                if arg.as_str() == "--" {
-                    options_ended = true;
+    fn strip_git_force_flags(&self, command: &str) -> Option<String> {
+        let segments = shell_word_spans(command)?;
+        let env_assign_pattern = self.env_assign_pattern.as_ref()?;
+        let mut removals = Vec::new();
+        for words in segments {
+            let values: Vec<_> = words.iter().map(|word| word.0.clone()).collect();
+            let executable =
+                strip_command_prefixes(&values, env_assign_pattern, &self.ignored_prefixes);
+            if values
+                .get(executable)
+                .is_some_and(|word| SHELL_PAYLOAD_BASENAMES.contains(&executable_basename(word)))
+            {
+                return None;
+            }
+            if values.get(executable).map(|word| executable_basename(word)) != Some("git")
+                || values.get(executable + 1).map(String::as_str) != Some("push")
+            {
+                continue;
+            }
+            let mut index = executable + 2;
+            while index < words.len() {
+                let arg = values[index].as_str();
+                if arg == "--" {
+                    break;
                 }
-                !is_force_flag
-            })
-            .cloned()
-            .collect();
-
-        render_command(&CommandToken {
-            executable: token.executable.clone(),
-            args,
-        })
+                if matches!(arg, "--force" | "-f" | "--force-with-lease")
+                    || arg.starts_with("--force-with-lease=")
+                {
+                    let (_, start, mut end) = words[index];
+                    // Consume one adjacent blank, leaving all other source
+                    // bytes (including quotes and shell operators) untouched.
+                    if command.as_bytes().get(end) == Some(&b' ') {
+                        end += 1;
+                    }
+                    removals.push((start, end));
+                } else if matches!(
+                    arg,
+                    "-o" | "--push-option"
+                        | "--repo"
+                        | "--receive-pack"
+                        | "--exec"
+                        | "--recurse-submodules"
+                ) {
+                    index += 1;
+                    if index >= words.len() {
+                        return None;
+                    }
+                } else if arg.starts_with('-') && !known_push_option(arg) {
+                    // Unknown options may consume the next word. Never guess
+                    // that a force-looking operand is a real force flag.
+                    return None;
+                }
+                index += 1;
+            }
+        }
+        if removals.is_empty() {
+            return None;
+        }
+        let mut rewrite = command.to_string();
+        for (start, end) in removals.into_iter().rev() {
+            rewrite.replace_range(start..end, "");
+        }
+        Some(rewrite)
     }
 
     /// Determine the most severe of two check results

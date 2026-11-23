@@ -38,12 +38,17 @@ fn force_push_pack(temp: &TempDir) -> PathBuf {
 }
 
 fn run_hook(rule_pack: &Path, payload: Value) -> Value {
+    let support = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_icg"))
         .args([
             "hook",
             "--rule-pack",
             rule_pack.to_str().expect("temporary path should be UTF-8"),
         ])
+        .env("ICG_HEALTH_PATH", support.path().join("health.json"))
+        .env("ICG_TELEMETRY_PATH", support.path().join("telemetry.json"))
+        .env("ICG_STATE_PATH", support.path().join("state.json"))
+        .env("ICG_DENIAL_LOG", support.path().join("denials.jsonl"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -167,5 +172,78 @@ fn force_push_is_sanitized_in_updated_input_for_both_harness_payloads() {
                 .contains("force-pushing"),
             "{harness} response should explain why the flag was stripped"
         );
+    }
+}
+
+#[test]
+fn rewrites_preserve_source_context_and_quoted_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let pack = force_push_pack(&temp);
+    for (command, expected) in [
+        (
+            "cd /tmp/review && git push --force origin main",
+            "cd /tmp/review && git push origin main",
+        ),
+        (
+            "FLAG='a b' timeout 60 /usr/bin/git push -f origin 'main:review branch'",
+            "FLAG='a b' timeout 60 /usr/bin/git push origin 'main:review branch'",
+        ),
+        (
+            "git push --push-option 'a;b' --force origin main",
+            "git push --push-option 'a;b' origin main",
+        ),
+        (
+            "git push --force -o 'a&&b' origin main; echo 'done | safe'",
+            "git push -o 'a&&b' origin main; echo 'done | safe'",
+        ),
+        (
+            "git push --force origin main && git push -f backup main",
+            "git push origin main && git push backup main",
+        ),
+    ] {
+        let response = run_hook(
+            &pack,
+            json!({"toolName":"Bash", "toolInput":{"command":command}}),
+        );
+        assert_eq!(
+            response["hookSpecificOutput"]["permissionDecision"], "allow",
+            "{command}: {response}"
+        );
+        assert_eq!(
+            response["hookSpecificOutput"]["updatedInput"]["command"], expected,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn unproven_rewrites_deny_instead_of_returning_an_unsafe_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let pack = force_push_pack(&temp);
+    for command in [
+        "bash -c 'git push --force origin main'",
+        "git push --force origin main > /tmp/push-log",
+        "git push --force origin main && bash -c 'git push --force backup main'",
+        "git push --force origin $BRANCH",
+        "git push --unknown-option --force origin main",
+        "git push --push-option --force origin main",
+    ] {
+        let response = run_hook(
+            &pack,
+            json!({"toolName":"Bash", "toolInput":{"command":command}}),
+        );
+        let output = &response["hookSpecificOutput"];
+        assert_eq!(
+            output["permissionDecision"], "deny",
+            "{command}: {response}"
+        );
+        assert!(
+            output.get("updatedInput").is_none(),
+            "{command}: {response}"
+        );
+        assert!(output["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("Remove --force"));
     }
 }

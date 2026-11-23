@@ -72,3 +72,20 @@ The integration test covers these two input envelopes:
 
 Both are normalized by the hook and receive the same `hookSpecificOutput`
 envelope required by the shared Claude/Codex profile.
+
+## Source-preserving rewrite boundary (2026-11-22)
+
+The replacement now comes from the original command source. For example,
+`cd /tmp/review && git push --push-option 'a;b' --force origin main` becomes
+`cd /tmp/review && git push --push-option 'a;b' origin main`: the directory,
+operator and quoted push-option value survive unchanged. Environment and
+ordinary executable wrapper prefixes survive too. Wrapper argv is quoted
+before rendering, so shell punctuation in an argument remains data.
+
+Only proven force-option spans are removed. Options that consume values
+(such as `--push-option`) cannot have their operands mistaken for force
+flags. Expansions, redirects, shell `-c` payloads, grouping and unknown push
+options receive an actionable denial when safe source rewriting cannot be
+proved. The denial tells the caller to remove the force option while keeping
+the shell context, and supplies no replacement input. A token-local rewrite
+must never discard an enclosing command or return the original force push.

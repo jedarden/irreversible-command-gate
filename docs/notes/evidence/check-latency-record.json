@@ -6,16 +6,16 @@
     "network": "none: neither default case is a push"
   },
   "environment": {
-    "timestamp_utc": "2026-09-26T10:27:24Z",
+    "timestamp_utc": "2026-11-23T03:10:50Z",
     "hostname": "codinghome",
     "kernel": "6.18.46",
     "cpu_model": "model name : 13th Gen Intel(R) Core(TM) i5-13500",
     "cpu_count": 20,
-    "memtotal": "MemTotal:       65621296 kB",
-    "loadavg": "12.50 12.12 10.65 6/5674 3025148",
+    "memtotal": "MemTotal:       65621312 kB",
+    "loadavg": "4.95 4.81 4.39 2/5523 2151741",
     "binary": "/build/irreversible-command-gate/release/icg",
     "binary_source": "cargo release build",
-    "version": "icg 0.1.71",
+    "version": "icg 0.1.72",
     "profile": "release",
     "cwd": "/tmp",
     "packs": {
@@ -42,26 +42,26 @@
       "expect": "ALLOW",
       "warmup": 10,
       "iterations": 100,
-      "min_ms": 11.646169,
-      "p50_ms": 15.5185335,
-      "mean_ms": 16.28763482,
-      "p90_ms": 20.132265,
-      "p99_ms": 22.655191,
-      "max_ms": 29.570462,
-      "stdev_ms": 3.0177454097055834
+      "min_ms": 9.502383,
+      "p50_ms": 10.719109,
+      "mean_ms": 11.32231753,
+      "p90_ms": 14.033694,
+      "p99_ms": 15.310153,
+      "max_ms": 15.329268,
+      "stdev_ms": 1.6515846879676563
     },
     "deny": {
       "command": "bao kv destroy secret/app/db",
       "expect": "DENIED by icg",
       "warmup": 10,
       "iterations": 100,
-      "min_ms": 11.678624,
-      "p50_ms": 18.679724,
-      "mean_ms": 23.531409829999998,
-      "p90_ms": 43.841319,
-      "p99_ms": 79.312912,
-      "max_ms": 102.068104,
-      "stdev_ms": 15.667115251522823
+      "min_ms": 10.595571,
+      "p50_ms": 12.5853065,
+      "mean_ms": 13.257276990000001,
+      "p90_ms": 16.26784,
+      "p99_ms": 17.659929,
+      "max_ms": 17.665075,
+      "stdev_ms": 2.06871724630692
     }
   }
 }

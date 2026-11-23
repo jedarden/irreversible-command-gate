@@ -86,7 +86,7 @@ legacy artifact). It never reads `ICG_PACK_DIR` or a checkout fallback. A checko
 evidence of what the installed hook enforces. See the full
 [pack-source resolution contract](docs/notes/pack-source-resolution.md).
 
-Median cost of a check on a warm cache: **~15–20 ms** on the reference
+Median cost of a check on a warm cache: **~10–15 ms** on the reference
 environment, measured and reproducible —
 [`scripts/bench-check-latency`](scripts/bench-check-latency), record and
 method in the
@@ -107,7 +107,7 @@ Grab the release binary — or build from source, which needs nothing but a
 Rust toolchain:
 
 ```bash
-curl -fsSLO https://github.com/jedarden/irreversible-command-gate/releases/download/v0.1.71/icg
+curl -fsSLO https://github.com/jedarden/irreversible-command-gate/releases/download/v0.1.72/icg
 chmod +x icg
 
 # or:  inspect the checkout's packs explicitly (this is not deployed coverage)

@@ -782,7 +782,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let overrides_directory = directory.path().join("overrides");
         let path = overrides_directory.join("example.toml");
-        save_override(&manifest(), &path).unwrap();
+        let mut current = manifest();
+        let today = Utc::now().date_naive();
+        current.last_justified_at = today.to_string();
+        current.expires_at = (today + chrono::Duration::days(30)).to_string();
+        save_override(&current, &path).unwrap();
 
         let mut engine = Engine::new();
         engine.load_pack(pack()).unwrap();

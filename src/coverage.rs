@@ -1,7 +1,7 @@
 use crate::overrides::{diff_overrides, load_override, validate_override, OverrideCoverageDiff};
 use crate::rule_pack::{Check, GuardedPattern, Pack, Pattern as RulePattern};
-use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use anyhow::{bail, Context, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ impl ReleaseIntegrityDiff {
 }
 
 /// Coverage diff result
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoverageDiff {
     /// IDs are retained as a convenience for callers that only need membership.
     pub removed_guarded_patterns: Vec<String>,
@@ -35,9 +35,11 @@ pub struct CoverageDiff {
     /// Newly disabled entries include the flag transition for the report.
     pub disabled_guarded_pattern_changes: Vec<PatternChange>,
     pub widened_safe_patterns: Vec<PatternChange>,
-    /// These are guarded_patterns whose `destructive` flag is true in both
-    /// manifests and whose check became narrower.
+    /// Changed checks previously marked destructive. Structural comparison
+    /// conservatively requires review rather than guessing language inclusion.
     pub narrowed_guarded_patterns: Vec<PatternChange>,
+    /// Behavior changes whose safety cannot be established by structural comparison.
+    pub policy_changes: Vec<PatternChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +55,7 @@ impl CoverageDiff {
             || !self.disabled_guarded_patterns.is_empty()
             || !self.widened_safe_patterns.is_empty()
             || !self.narrowed_guarded_patterns.is_empty()
+            || !self.policy_changes.is_empty()
     }
 
     /// Return whether a supplied justification is explicit and non-blank.
@@ -137,6 +140,16 @@ pub fn render_coverage_diff_report(
     }
     writeln!(report).unwrap();
 
+    writeln!(report, "## Other policy changes requiring review").unwrap();
+    if diff.policy_changes.is_empty() {
+        writeln!(report, "None.").unwrap();
+    } else {
+        for change in &diff.policy_changes {
+            write_change(&mut report, change);
+        }
+    }
+    writeln!(report).unwrap();
+
     if diff.has_regressions() {
         writeln!(
             report,
@@ -170,9 +183,74 @@ pub fn run_coverage_diff(
     previous_path: std::path::PathBuf,
     current_path: std::path::PathBuf,
 ) -> Result<CoverageDiff> {
+    if previous_path.is_dir() || current_path.is_dir() {
+        let previous = policy_packs(&previous_path)?;
+        let current = policy_packs(&current_path)?;
+        let mut combined = CoverageDiff::default();
+        for (id, pack) in previous {
+            let empty = Pack {
+                id: id.clone(),
+                tool_keywords: pack.tool_keywords.clone(),
+                applies_to: pack.applies_to.clone(),
+                safe_patterns: Vec::new(),
+                guarded_patterns: Vec::new(),
+            };
+            let mut diff = compare_packs(&pack, current.get(&id).unwrap_or(&empty))?;
+            combined
+                .removed_guarded_patterns
+                .append(&mut diff.removed_guarded_patterns);
+            combined
+                .removed_guarded_pattern_changes
+                .append(&mut diff.removed_guarded_pattern_changes);
+            combined
+                .disabled_guarded_patterns
+                .append(&mut diff.disabled_guarded_patterns);
+            combined
+                .disabled_guarded_pattern_changes
+                .append(&mut diff.disabled_guarded_pattern_changes);
+            combined
+                .widened_safe_patterns
+                .append(&mut diff.widened_safe_patterns);
+            combined
+                .narrowed_guarded_patterns
+                .append(&mut diff.narrowed_guarded_patterns);
+            combined.policy_changes.append(&mut diff.policy_changes);
+        }
+        return Ok(combined);
+    }
     let previous = load_rule_pack(previous_path)?;
     let current = load_rule_pack(current_path)?;
+    compare_packs(&previous, &current)
+}
 
+/// Read modular policy without flattening away pack dispatch and safe-pattern scope.
+pub(crate) fn policy_packs(path: &Path) -> Result<BTreeMap<String, Pack>> {
+    let mut paths = if path.is_dir() {
+        std::fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?
+    } else {
+        vec![path.to_path_buf()]
+    };
+    if path.is_dir() {
+        paths.retain(|entry| entry.extension().is_some_and(|ext| ext == "json"));
+    }
+    paths.sort();
+    let mut packs = BTreeMap::new();
+    for path in paths {
+        let pack = load_rule_pack(path.clone())
+            .with_context(|| format!("failed to load policy {}", path.display()))?;
+        if packs.insert(pack.id.clone(), pack).is_some() {
+            bail!("duplicate pack ID in {}", path.display());
+        }
+    }
+    if packs.is_empty() {
+        bail!("policy source {} contains no packs", path.display());
+    }
+    Ok(packs)
+}
+
+fn compare_packs(previous: &Pack, current: &Pack) -> Result<CoverageDiff> {
     // Build maps by pattern ID for easy lookup
     let previous_guarded: HashMap<&str, &GuardedPattern> = previous
         .guarded_patterns
@@ -243,13 +321,24 @@ pub fn run_coverage_diff(
         if let Some(curr_pattern) = current_safe.get(id) {
             let prev_regex = extract_regex(&prev_pattern.check);
             let curr_regex = extract_regex(&curr_pattern.check);
-            if is_pattern_widened(&prev_regex, &curr_regex) {
+            if serde_json::to_value(&prev_pattern.check)?
+                != serde_json::to_value(&curr_pattern.check)?
+            {
                 widened_safe.push(PatternChange {
                     pattern_id: id.to_string(),
                     previous: prev_regex,
                     current: curr_regex,
                 });
             }
+        }
+    }
+    for (id, pattern) in &current_safe {
+        if !previous_safe.contains_key(id) {
+            widened_safe.push(PatternChange {
+                pattern_id: id.to_string(),
+                previous: "<absent>".to_string(),
+                current: serde_json::to_string(&pattern.check)?,
+            });
         }
     }
     widened_safe.sort_by(|left, right| left.pattern_id.cmp(&right.pattern_id));
@@ -259,10 +348,12 @@ pub fn run_coverage_diff(
     for (id, prev_pattern) in &previous_guarded {
         if let Some(curr_pattern) = current_guarded.get(id) {
             // Only check patterns marked as destructive
-            if prev_pattern.destructive && curr_pattern.destructive {
+            if prev_pattern.destructive {
                 let prev_regex = extract_regex(&prev_pattern.check);
                 let curr_regex = extract_regex(&curr_pattern.check);
-                if is_pattern_narrowed(&prev_regex, &curr_regex) {
+                if serde_json::to_value(&prev_pattern.check)?
+                    != serde_json::to_value(&curr_pattern.check)?
+                {
                     narrowed_guarded.push(PatternChange {
                         pattern_id: id.to_string(),
                         previous: prev_regex,
@@ -274,6 +365,66 @@ pub fn run_coverage_diff(
     }
     narrowed_guarded.sort_by(|left, right| left.pattern_id.cmp(&right.pattern_id));
 
+    let mut policy_changes = Vec::new();
+    for (field, before, after) in [
+        (
+            "tool_keywords",
+            serde_json::to_value(&previous.tool_keywords)?,
+            serde_json::to_value(&current.tool_keywords)?,
+        ),
+        (
+            "applies_to",
+            serde_json::to_value(&previous.applies_to)?,
+            serde_json::to_value(&current.applies_to)?,
+        ),
+    ] {
+        if before != after {
+            policy_changes.push(PatternChange {
+                pattern_id: format!("{}:{field}", previous.id),
+                previous: before.to_string(),
+                current: after.to_string(),
+            });
+        }
+    }
+    for (id, before) in &previous_guarded {
+        let Some(after) = current_guarded.get(id) else {
+            continue;
+        };
+        let before_behavior = serde_json::json!({
+            "check": before.check, "destructive": before.destructive,
+            "channel": before.redirect.channel, "rewrite_template": before.redirect.rewrite_template,
+        });
+        let after_behavior = serde_json::json!({
+            "check": after.check, "destructive": after.destructive,
+            "channel": after.redirect.channel, "rewrite_template": after.redirect.rewrite_template,
+        });
+        if before_behavior != after_behavior {
+            policy_changes.push(PatternChange {
+                pattern_id: id.to_string(),
+                previous: before_behavior.to_string(),
+                current: after_behavior.to_string(),
+            });
+        }
+    }
+    let before_order: Vec<_> = previous
+        .guarded_patterns
+        .iter()
+        .map(|rule| &rule.id)
+        .collect();
+    let after_order: Vec<_> = current
+        .guarded_patterns
+        .iter()
+        .map(|rule| &rule.id)
+        .collect();
+    if !after_order.starts_with(&before_order) && before_order != after_order {
+        policy_changes.push(PatternChange {
+            pattern_id: format!("{}:guarded_order", previous.id),
+            previous: serde_json::to_string(&before_order)?,
+            current: serde_json::to_string(&after_order)?,
+        });
+    }
+    policy_changes.sort_by(|left, right| left.pattern_id.cmp(&right.pattern_id));
+
     Ok(CoverageDiff {
         removed_guarded_patterns: removed,
         removed_guarded_pattern_changes: removed_changes,
@@ -284,6 +435,7 @@ pub fn run_coverage_diff(
         disabled_guarded_pattern_changes: disabled_guarded,
         widened_safe_patterns: widened_safe,
         narrowed_guarded_patterns: narrowed_guarded,
+        policy_changes,
     })
 }
 
@@ -298,8 +450,8 @@ pub fn run_release_integrity_diff(
     current_override_path: Option<PathBuf>,
 ) -> Result<ReleaseIntegrityDiff> {
     let rule_pack = run_coverage_diff(previous_path.clone(), current_path.clone())?;
-    let previous_pack = load_rule_pack(previous_path)?;
-    let current_pack = load_rule_pack(current_path)?;
+    let previous_packs: Vec<_> = policy_packs(&previous_path)?.into_values().collect();
+    let current_packs: Vec<_> = policy_packs(&current_path)?.into_values().collect();
     let previous_override = previous_override_path
         .as_deref()
         .map(load_override)
@@ -318,7 +470,7 @@ pub fn run_release_integrity_diff(
             manifest,
             &manifest.repository,
             &manifest.release_ref,
-            std::slice::from_ref(&previous_pack),
+            &previous_packs,
         )?;
     }
     if let Some(manifest) = current_override.as_ref() {
@@ -326,7 +478,7 @@ pub fn run_release_integrity_diff(
             manifest,
             &manifest.repository,
             &manifest.release_ref,
-            std::slice::from_ref(&current_pack),
+            &current_packs,
         )?;
     }
 
@@ -416,6 +568,8 @@ fn extract_regex(check: &Check) -> String {
     }
 }
 
+/// Legacy regex heuristic, retained for compatibility. The release coverage
+/// gate compares complete checks conservatively and does not use this helper.
 /// Check if a pattern has been widened (allows more than before)
 ///
 /// For regex patterns:
@@ -451,6 +605,8 @@ pub fn is_pattern_widened(previous: &str, current: &str) -> bool {
     false
 }
 
+/// Legacy regex heuristic, retained for compatibility. The release coverage
+/// gate compares complete checks conservatively and does not use this helper.
 /// Check if a destructive pattern has been narrowed (catches less than before)
 ///
 /// For regex patterns:

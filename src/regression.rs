@@ -253,6 +253,58 @@ fn requires_release_regression_case(pattern: &GuardedPattern) -> bool {
         )
 }
 
+/// Replay retained historical cases through the actual candidate engine. Unlike
+/// generation, this never edits or filters cases using the candidate's rule data.
+pub fn replay_release_baseline<P: AsRef<Path>>(
+    candidate: P,
+    baseline: &RegressionSuite,
+) -> Result<()> {
+    if baseline.version != SUITE_VERSION || baseline.cases.is_empty() {
+        bail!("release baseline must be a non-empty version {SUITE_VERSION} suite");
+    }
+    let mut engine = crate::engine::Engine::new();
+    for pack in crate::coverage::policy_packs(candidate.as_ref())?.into_values() {
+        engine.load_pack(pack)?;
+    }
+    let mut seen = HashSet::new();
+    for case in &baseline.cases {
+        if !seen.insert((
+            &case.pack_id,
+            &case.pattern_id,
+            &case.command,
+            &case.file_path,
+            &case.content,
+        )) {
+            bail!("duplicate release baseline case '{}'", case.pattern_id);
+        }
+        let result =
+            match (&case.file_path, &case.content) {
+                (Some(file_path), Some(content)) if case.command.is_empty() => engine
+                    .evaluate_content(&ContentSource::Write {
+                        file_path: file_path.clone(),
+                        content: content.clone(),
+                    }),
+                (None, None) if !case.command.is_empty() => engine
+                    .evaluate_command(&crate::engine::CommandSource::Hook(case.command.clone())),
+                _ => bail!(
+                    "incomplete input in release baseline case '{}'",
+                    case.pattern_id
+                ),
+            };
+        if !matches!(&result, crate::engine::CheckResult::Denied { pack_id, pattern_id, .. }
+            if pack_id == &case.pack_id && pattern_id == &case.pattern_id)
+        {
+            // Do not print the command/content: retained traffic can contain secrets.
+            bail!(
+                "release baseline regression: {}/{} no longer denies with its original attribution",
+                case.pack_id,
+                case.pattern_id
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Verify a previously generated suite against a rule pack.
 ///
 /// This is the build-gate operation: it requires an exact one-to-one mapping

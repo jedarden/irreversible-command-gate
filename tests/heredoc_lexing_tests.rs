@@ -1,4 +1,4 @@
-//! A heredoc body is literal text, not shell to be lexed.
+//! A quoted heredoc body is literal text; expanding bodies inspect $().
 //!
 //! `lex_shell_commands` had no `<<` handling at all, so an apostrophe inside a
 //! heredoc body opened a quote that never closed. The remainder of the command
@@ -154,4 +154,75 @@ fn a_real_command_after_a_truncating_message_is_still_caught() {
         denied(command),
         "the lexer must recover and still see the destroy"
     );
+}
+
+#[test]
+fn ordinary_subshells_dispatch_guarded_commands() {
+    for command in [
+        "(bao kv destroy secret/test)",
+        "((bao kv destroy secret/test))",
+        "(echo harmless; (bao kv destroy secret/test))",
+        "echo before && (bao kv destroy secret/test)",
+    ] {
+        assert!(denied(command), "{command}");
+    }
+    for command in [
+        "echo '(bao kv destroy secret/test)'",
+        "(bao kv get secret/test)",
+        "printf '%s' '(bao kv destroy secret/test)'",
+    ] {
+        assert!(!denied(command), "{command}");
+    }
+}
+
+#[test]
+fn expanding_heredocs_inspect_only_executable_substitutions() {
+    for command in [
+        "cat <<EOF\n$(bao kv destroy secret/test)\nEOF",
+        "cat <<EOF\nTOKEN=$(bao kv destroy secret/test)\nEOF",
+        "cat <<-EOF\n\t$(bao kv destroy secret/test)\n\tEOF",
+        "cat <<EOF\nprose's \"$(bao 'kv' destroy secret/test)\"\nEOF",
+        "cat <<EOF\n$(echo $(bao kv destroy secret/test))\nEOF",
+    ] {
+        assert!(denied(command), "{command}");
+    }
+    for command in [
+        "cat <<'EOF'\n$(bao kv destroy secret/test)\nEOF",
+        "cat <<\"EOF\"\n$(bao kv destroy secret/test)\nEOF",
+        "cat <<E'OF'\n$(bao kv destroy secret/test)\nEOF",
+        "cat <<\\EOF\n$(bao kv destroy secret/test)\nEOF",
+        "cat <<EOF\nbao kv destroy secret/test\nEOF",
+        "cat <<EOF\n\\$(bao kv destroy secret/test)\nEOF",
+        "cat <<EOF\n$(bao kv get secret/test)\nEOF",
+    ] {
+        assert!(!denied(command), "{command}");
+    }
+}
+
+#[test]
+fn redirect_filename_substitutions_remain_visible_to_command_dispatch() {
+    for command in [
+        "echo harmless >\"$(bao kv destroy secret/test)\"",
+        "echo harmless >$(bao kv destroy secret/test)",
+    ] {
+        assert!(denied(command), "{command}");
+    }
+    for command in [
+        "echo harmless >'$(bao kv destroy secret/test)'",
+        "echo harmless >\"\\$(bao kv destroy secret/test)\"",
+    ] {
+        assert!(!denied(command), "{command}");
+    }
+}
+
+#[test]
+fn ansi_c_quoted_heredoc_delimiters_do_not_swallow_later_commands() {
+    for opener in ["<<$'EOF'", "<<$'E\\x4fF'", "<<$'E\\117F'", "<<$\"EOF\""] {
+        let command = format!(
+            "cat {opener}\n$(bao kv destroy secret/literal)\nEOF\nbao kv destroy secret/test"
+        );
+        assert!(denied(&command), "{opener} must resume after EOF");
+        let literal = format!("cat {opener}\n$(bao kv destroy secret/literal)\nEOF");
+        assert!(!denied(&literal), "{opener} body remains literal");
+    }
 }

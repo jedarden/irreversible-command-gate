@@ -32,8 +32,8 @@ This document provides realistic, step-by-step scenarios demonstrating how icg w
 #### Step 1: Download and Install
 
 ```bash
-# Release binary, packs, and the manifest Step 2 verifies (v0.1.71, linux x86_64)
-BASE=https://github.com/jedarden/irreversible-command-gate/releases/download/v0.1.71
+# Release binary, packs, and the manifest Step 2 verifies (v0.1.72, linux x86_64)
+BASE=https://github.com/jedarden/irreversible-command-gate/releases/download/v0.1.72
 curl -fsSLO "$BASE/icg" && curl -fsSLO "$BASE/icg-packs.tar.gz"
 curl -fsSLO "$BASE/pack-manifest.json"
 

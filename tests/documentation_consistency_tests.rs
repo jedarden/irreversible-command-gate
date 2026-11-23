@@ -1577,8 +1577,13 @@ fn coverage_justifications_name_real_patterns() {
         }
         let pack: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).expect("pack parses");
-        for pattern in pack["guarded_patterns"].as_array().unwrap() {
-            shipped.insert(pattern["id"].as_str().unwrap().to_owned());
+        for field in ["guarded_patterns", "safe_patterns"] {
+            for pattern in pack[field].as_array().unwrap() {
+                shipped.insert(pattern["id"].as_str().unwrap().to_owned());
+            }
+        }
+        for field in ["tool_keywords", "applies_to", "guarded_order"] {
+            shipped.insert(format!("{}:{field}", pack["id"].as_str().unwrap()));
         }
     }
 

@@ -132,18 +132,18 @@ fn install_script_installs_root_owned() {
 fn practice_mode_registers_a_non_enforcing_hook() {
     let s = script();
     assert!(
-        s.contains(r#"HOOK_COMMAND="$BIN hook --practice""#),
-        "--practice must register `icg hook --practice`, not the enforcing form"
+        s.contains(r#"HOOK_COMMAND="$HOOK_COMMAND --practice""#),
+        "--practice must extend the configured invocation with --practice"
     );
     assert!(
         s.contains("it will block NOTHING"),
         "the installer should say plainly that a practice install enforces nothing"
     );
-    // The self-test deliberately probes the ENFORCING path: a practice
-    // deployment still needs proof the guard is capable of denying.
+    // A practice deployment proves both enforcement capability and the exact
+    // invocation's non-enforcing behavior. Runtime coverage is in the isolated
+    // installer integration tests rather than inferred from these strings.
     assert!(
-        s.contains(r#"| ICG_RULE_PACK="$PACK_DIR" "$BIN" hook 2>/dev/null"#),
-        "the self-test must probe `icg hook` without --practice, so a practice \
-         install still proves the guard can deny"
+        s.contains("$ENFORCING_COMMAND") && s.contains("REGISTERED_PROBE="),
+        "test capability and the exact registered invocation"
     );
 }

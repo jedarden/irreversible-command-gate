@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "pack_id": "argocd-topology",
+      "pattern_id": "duplicate-ardenone-cluster-root",
+      "command": "",
+      "file_path": "ardenone-cluster-application.yml",
+      "content": "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: applications-ardenone-cluster\nspec:\n  source:\n    path: ./k8s/ardenone-cluster",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "docker",
+      "pattern_id": "docker-system-prune-all",
+      "command": "docker system prune --all",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "docker",
+      "pattern_id": "docker-volume-rm",
+      "command": "docker volume rm my-volume",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "docker",
+      "pattern_id": "docker-image-rm-force",
+      "command": "docker image rm --force nginx:latest",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "git",
+      "pattern_id": "git-commit-without-pathspec",
+      "command": "git commit -m 'release checkpoint'",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "image-tag",
+      "pattern_id": "image-tag-latest",
+      "command": "",
+      "file_path": "regression.yaml",
+      "content": "image: ronaldraygun/example:latest",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "image-tag",
+      "pattern_id": "image-tag-bare-sha",
+      "command": "",
+      "file_path": "regression.yaml",
+      "content": "image: ronaldraygun/example:0123456789abcdef0123456789abcdef01234567",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "kubectl",
+      "pattern_id": "kubectl-delete",
+      "command": "kubectl delete pvc data-postgres-0 -n commitgraph-production",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "misc",
+      "pattern_id": "needle-cleanup",
+      "command": "needle cleanup",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "openbao",
+      "pattern_id": "openbao-destructive-verb",
+      "command": "bao kv destroy secret/data/example 1",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "storage-class",
+      "pattern_id": "storage-class-ssd",
+      "command": "",
+      "file_path": "regression.yaml",
+      "content": "storageClassName: ssd-large",
+      "expected": "deny"
+    },
+    {
+      "pack_id": "git",
+      "pattern_id": "git-credential-fill-bare-stdout",
+      "command": "git credential fill",
+      "expected": "deny"
+    }
+  ]
+}

@@ -65,9 +65,23 @@ fn updated_input_rewrites_wrapper_argv_before_exec() {
     }
     let path = std::env::join_paths(path_entries).expect("test PATH should be valid");
 
-    for force_flag in ["--force", "-f", "--force-with-lease"] {
+    for (force_flag, extra, expected) in [
+        ("--force", None, "argv: [push] [origin] [main]\n"),
+        ("-f", None, "argv: [push] [origin] [main]\n"),
+        ("--force-with-lease", None, "argv: [push] [origin] [main]\n"),
+        (
+            "--force",
+            Some("a;b && c | d > e"),
+            "argv: [push] [--push-option] [a;b && c | d > e] [origin] [main]\n",
+        ),
+    ] {
+        let mut args = vec!["wrapper", tool, "push", force_flag];
+        if let Some(value) = extra {
+            args.extend(["--push-option", value]);
+        }
+        args.extend(["origin", "main"]);
         let output = Command::new(env!("CARGO_BIN_EXE_icg"))
-            .args(["wrapper", tool, "push", force_flag, "origin", "main"])
+            .args(args)
             .env("ICG_RULE_PACK", &pack_path)
             .env(
                 "ICG_HEALTH_PATH",
@@ -77,6 +91,8 @@ fn updated_input_rewrites_wrapper_argv_before_exec() {
                 "ICG_TELEMETRY_PATH",
                 temp.path().join(format!("telemetry-{force_flag}.json")),
             )
+            .env("ICG_STATE_PATH", temp.path().join("state.json"))
+            .env("ICG_DENIAL_LOG", temp.path().join("denials.jsonl"))
             .env("HOME", temp.path())
             .env("XDG_CACHE_HOME", temp.path().join("cache"))
             .env("PATH", path.clone())
@@ -90,7 +106,7 @@ fn updated_input_rewrites_wrapper_argv_before_exec() {
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "argv: [push] [origin] [main]\n",
+            expected,
             "the real tool should receive rewritten argv without {force_flag}"
         );
 

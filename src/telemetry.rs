@@ -207,9 +207,11 @@ impl EvaluationWindow {
 
     /// Add a record to the window, evicting oldest if at capacity
     pub fn push(&mut self, record: EvaluationRecord) {
-        if self.records.len() == self.capacity {
-            self.records.remove(0);
+        if self.capacity == 0 {
+            return;
         }
+        let overflow = self.records.len().saturating_sub(self.capacity - 1);
+        self.records.drain(..overflow);
         self.records.push(record);
     }
 
@@ -405,6 +407,27 @@ pub struct TelemetryStore {
 
     /// Path to telemetry file on disk
     store_path: PathBuf,
+
+    /// Only this handle's uncommitted changes, never serialized snapshots.
+    #[serde(skip)]
+    pending: Vec<TelemetryMutation>,
+}
+
+#[derive(Debug, Clone)]
+enum TelemetryMutation {
+    Evaluation(EvaluationRecord),
+    RuleMatch {
+        pack_id: String,
+        pattern_id: String,
+        denied: bool,
+    },
+    Health(HealthTelemetry),
+    EmergencyBypass(EmergencyBypassEvent),
+    Config(TelemetryConfig),
+    RestoreRules(std::collections::BTreeMap<String, RuleEvaluationTelemetry>),
+    RestoreBypasses(Vec<EmergencyBypassEvent>),
+    Rollback(DateTime<Utc>),
+    Clear,
 }
 
 impl TelemetryStore {
@@ -418,6 +441,7 @@ impl TelemetryStore {
             rule_metrics: std::collections::BTreeMap::new(),
             emergency_bypasses: Vec::new(),
             store_path,
+            pending: Vec::new(),
         }
     }
 
@@ -428,15 +452,16 @@ impl TelemetryStore {
 
     /// Create telemetry store with custom configuration
     pub fn with_config(store_path: PathBuf, config: TelemetryConfig) -> Self {
-        Self {
-            window: EvaluationWindow::new(config.window_size),
-            config,
-            last_rollback_at: None,
-            health: HealthTelemetry::default(),
-            rule_metrics: std::collections::BTreeMap::new(),
-            emergency_bypasses: Vec::new(),
-            store_path,
-        }
+        let mut store = Self::new(store_path);
+        store.set_config(config);
+        store
+    }
+
+    /// Change settings while preserving the newest persisted events and health.
+    /// Reducing the window keeps the most recently committed evaluations with
+    /// their original timestamps. A zero-size window retains no evaluations.
+    pub fn set_config(&mut self, config: TelemetryConfig) {
+        self.apply_and_queue(TelemetryMutation::Config(config));
     }
 
     /// Load telemetry from disk, or create new if file doesn't exist
@@ -464,26 +489,23 @@ impl TelemetryStore {
         }
     }
 
-    /// Persist telemetry state to disk
+    /// Commit only this handle's pending operations to the latest disk state.
     ///
-    /// The other durable stores in the telemetry cache (`health-state.json`,
-    /// `session-state.json`) serialize writers with a lock and write to a
-    /// pid-suffixed temp file. Telemetry did neither: concurrent writers
-    /// shared one fixed temp path, so under multi-process load two writers
-    /// could truncate and rewrite each other's temp file mid-write, tearing
-    /// the store after the rename. This persist now takes the same kind of
-    /// lock and reclaims the same kind of orphan.
-    pub fn persist(&self) -> Result<()> {
-        let content =
-            serde_json::to_string_pretty(self).context("Failed to serialize telemetry store")?;
-
-        if let Some(parent) = self.store_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create telemetry directory {}", parent.display())
-                })?;
-            }
-        }
+    /// Handles may have loaded the same old snapshot. The inter-process lock
+    /// covers reading the latest state, replaying local operations, and atomic
+    /// replacement, so an unrelated concurrent event or counter is preserved.
+    /// Successful commits refresh this handle and drain the pending operations;
+    /// repeated persists do not record an evaluation twice. A failed commit
+    /// leaves pending operations available for retry.
+    pub fn persist(&mut self) -> Result<()> {
+        let parent = self
+            .store_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create telemetry directory {}", parent.display())
+        })?;
 
         let file_name = self
             .store_path
@@ -491,12 +513,16 @@ impl TelemetryStore {
             .context("Telemetry path has no file name")?
             .to_string_lossy()
             .into_owned();
-        let parent = self.store_path.parent().unwrap_or_else(|| Path::new("."));
         let temp_path = crate::temp_files::temp_path(parent, &file_name, std::process::id());
-
-        // Serialize the write so a rename never replaces a torn document.
         let _lock =
             crate::temp_files::WriteLock::acquire(&parent.join(format!(".{file_name}.lock")))?;
+
+        let mut latest = Self::load_or_create(self.store_path.clone())?;
+        for operation in &self.pending {
+            latest.apply(operation);
+        }
+        let content =
+            serde_json::to_string_pretty(&latest).context("Failed to serialize telemetry store")?;
 
         std::fs::write(&temp_path, content).with_context(|| {
             format!(
@@ -523,7 +549,59 @@ impl TelemetryStore {
             std::fs::remove_file(&legacy_temp).ok();
         }
 
+        *self = latest;
         Ok(())
+    }
+
+    fn apply_and_queue(&mut self, operation: TelemetryMutation) {
+        self.apply(&operation);
+        self.pending.push(operation);
+    }
+
+    fn apply(&mut self, operation: &TelemetryMutation) {
+        match operation {
+            TelemetryMutation::Evaluation(record) => self.window.push(record.clone()),
+            TelemetryMutation::RuleMatch {
+                pack_id,
+                pattern_id,
+                denied,
+            } => {
+                let entry = self
+                    .rule_metrics
+                    .entry(format!("{pack_id}\u{1f}{pattern_id}"))
+                    .or_insert_with(|| RuleEvaluationTelemetry {
+                        pack_id: pack_id.clone(),
+                        pattern_id: pattern_id.clone(),
+                        ..Default::default()
+                    });
+                entry.match_count = entry.match_count.saturating_add(1);
+                entry.deny_count = entry.deny_count.saturating_add(u64::from(*denied));
+            }
+            TelemetryMutation::Health(health) => self.health = health.clone(),
+            TelemetryMutation::EmergencyBypass(event) => {
+                self.emergency_bypasses.push(event.clone());
+                let overflow = self
+                    .emergency_bypasses
+                    .len()
+                    .saturating_sub(EMERGENCY_BYPASS_EVENT_CAPACITY);
+                self.emergency_bypasses.drain(..overflow);
+            }
+            TelemetryMutation::Config(config) => {
+                self.config = config.clone();
+                self.window.capacity = config.window_size;
+                let overflow = self.window.len().saturating_sub(config.window_size);
+                self.window.records.drain(..overflow);
+            }
+            TelemetryMutation::RestoreRules(metrics) => self.rule_metrics = metrics.clone(),
+            TelemetryMutation::RestoreBypasses(events) => self.emergency_bypasses = events.clone(),
+            TelemetryMutation::Rollback(timestamp) => self.last_rollback_at = Some(*timestamp),
+            TelemetryMutation::Clear => {
+                self.window.clear();
+                self.last_rollback_at = None;
+                self.rule_metrics.clear();
+                self.emergency_bypasses.clear();
+            }
+        }
     }
 
     /// Record an evaluation result
@@ -547,7 +625,7 @@ impl TelemetryStore {
             harness: harness.map(str::to_string),
         };
 
-        self.window.push(record);
+        self.apply_and_queue(TelemetryMutation::Evaluation(record));
     }
 
     /// Record an evaluation and associate it with the rule that matched.
@@ -564,19 +642,11 @@ impl TelemetryStore {
         let (Some(pack_id), Some(pattern_id)) = (pack_id, pattern_id) else {
             return;
         };
-        let key = format!("{pack_id}\u{1f}{pattern_id}");
-        let entry = self
-            .rule_metrics
-            .entry(key)
-            .or_insert_with(|| RuleEvaluationTelemetry {
-                pack_id: pack_id.to_string(),
-                pattern_id: pattern_id.to_string(),
-                ..Default::default()
-            });
-        entry.match_count = entry.match_count.saturating_add(1);
-        if verdict.is_deny() {
-            entry.deny_count = entry.deny_count.saturating_add(1);
-        }
+        self.apply_and_queue(TelemetryMutation::RuleMatch {
+            pack_id: pack_id.to_string(),
+            pattern_id: pattern_id.to_string(),
+            denied: verdict.is_deny(),
+        });
     }
 
     /// Return the persisted per-rule counters for monitoring exporters.
@@ -589,7 +659,7 @@ impl TelemetryStore {
         &mut self,
         metrics: impl IntoIterator<Item = RuleEvaluationTelemetry>,
     ) {
-        self.rule_metrics = metrics
+        let metrics = metrics
             .into_iter()
             .map(|metric| {
                 (
@@ -598,23 +668,17 @@ impl TelemetryStore {
                 )
             })
             .collect();
+        self.apply_and_queue(TelemetryMutation::RestoreRules(metrics));
     }
 
     /// Record an emergency bypass without accepting command or tool-input
     /// data. Keep a bounded history so an exported telemetry file cannot grow
     /// indefinitely if an incident leaves the variable exported.
     pub fn record_emergency_bypass(&mut self, front_end: impl Into<String>) {
-        let overflow = self
-            .emergency_bypasses
-            .len()
-            .saturating_sub(EMERGENCY_BYPASS_EVENT_CAPACITY.saturating_sub(1));
-        if overflow > 0 {
-            self.emergency_bypasses.drain(..overflow);
-        }
-        self.emergency_bypasses.push(EmergencyBypassEvent {
+        self.apply_and_queue(TelemetryMutation::EmergencyBypass(EmergencyBypassEvent {
             timestamp: Utc::now(),
             front_end: front_end.into(),
-        });
+        }));
     }
 
     /// Return the retained emergency-bypass activation audit records.
@@ -633,7 +697,7 @@ impl TelemetryStore {
             .len()
             .saturating_sub(EMERGENCY_BYPASS_EVENT_CAPACITY);
         bypasses.drain(..overflow);
-        self.emergency_bypasses = bypasses;
+        self.apply_and_queue(TelemetryMutation::RestoreBypasses(bypasses));
     }
 
     /// Get the current evaluation window
@@ -658,7 +722,7 @@ impl TelemetryStore {
 
     /// Record the current durable health metrics in the telemetry store.
     pub fn record_health_metrics(&mut self, metrics: &crate::health::HealthMetrics) {
-        self.health = HealthTelemetry {
+        self.apply_and_queue(TelemetryMutation::Health(HealthTelemetry {
             total_crashes: metrics.total_crashes as u64,
             consecutive_clean_runs: metrics.consecutive_clean_runs as u64,
             uptime_seconds: metrics
@@ -669,7 +733,7 @@ impl TelemetryStore {
             health_status: metrics.status,
             last_crash_at: metrics.last_crash_at,
             last_start_at: metrics.last_start_at,
-        };
+        }));
     }
 
     /// Check if rollback is on cooldown
@@ -684,15 +748,12 @@ impl TelemetryStore {
 
     /// Update last rollback timestamp (call after successful rollback)
     pub fn mark_rollback_performed(&mut self) {
-        self.last_rollback_at = Some(Utc::now());
+        self.apply_and_queue(TelemetryMutation::Rollback(Utc::now()));
     }
 
     /// Clear all telemetry data (useful for testing or reset)
     pub fn clear(&mut self) {
-        self.window.clear();
-        self.last_rollback_at = None;
-        self.rule_metrics.clear();
-        self.emergency_bypasses.clear();
+        self.apply_and_queue(TelemetryMutation::Clear);
     }
 }
 
@@ -1325,10 +1386,9 @@ mod tests {
             worker.join().expect("worker panicked")?;
         }
 
-        // Every rename leaves a complete document, so the final store parses
-        // and holds at least one evaluation from some writer.
+        // Atomic replacement also preserves every committed evaluation.
         let loaded = TelemetryStore::load_or_create(store_path)?;
-        assert!(!loaded.window().is_empty());
+        assert_eq!(loaded.window().len(), 8 * 25);
         Ok(())
     }
 
@@ -1344,7 +1404,6 @@ mod tests {
             b"orphan",
         )?;
         std::fs::write(temp_dir.path().join("telemetry.tmp"), b"legacy")?;
-        std::fs::write(temp_dir.path().join("telemetry.json"), br#"{"window":{}}"#)?;
 
         let mut store = TelemetryStore::new(store_path.clone());
         store.record_evaluation(Verdict::Allowed, None, None, None);

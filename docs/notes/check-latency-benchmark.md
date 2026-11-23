@@ -51,7 +51,7 @@ pass them absolute.
 
 ## Measured record
 
-**Current record — 2026-09-26, icg 0.1.71** (release build, rustc 1.97.1;
+**Current record — 2026-11-23, icg 0.1.72** (release build;
 source identical at the commit carrying this record), on `codinghome`.
 Exact command — the shipped-pack-set form above, the claim's subject,
 isolated from any installed `/etc/icg` set:
@@ -71,26 +71,22 @@ count: **10 warmup + 100 timed runs per case**.
 
 | Case (warm page cache) | p50 | p90 |
 | --- | --- | --- |
-| allow — `git status` | 15.5 ms | 20.1 ms |
-| deny — `bao kv destroy secret/app/db` | 18.7 ms | 43.8 ms |
+| allow — `git status` | 10.7 ms | 14.0 ms |
+| deny — `bao kv destroy secret/app/db` | 12.6 ms | 16.3 ms |
 
 | | |
 |---|---|
-| Host | Hetzner EX44-class, 13th Gen Intel Core i5-13500, 20 cores, 64 GB RAM |
-| Kernel | Linux 6.18.46 |
-| Load during measurement | ~10–12.5 (shared fleet box; medians are robust, tails are not — the deny p90 above is exactly such a tail) |
+| Host | model name : 13th Gen Intel(R) Core(TM) i5-13500, 20 logical CPUs; memory recorded in raw report |
+| Kernel | 6.18.46 |
+| Load during measurement | 4.95 4.81 4.39 2/5523 2151741 (shared host) |
 | Packs | the 11 shipped `packs/*.json` — 29 guarded + 21 safe patterns |
 
-Both medians land inside the quoted **~15–20 ms** band, so the README
-figure stands. What changed with this refresh is not the number but the
-record's age: the previous record was measured on icg 0.1.66, five
-releases before the binary a reader would actually run. Re-measuring is a
-release step now, not an ad-hoc repair — see the release-cutting runbook's
-re-measure step, and the version tie
-(`committed_latency_record_is_current_with_the_release_version`,
-`tests/documentation_consistency_tests.rs`) that fails the build when the
-committed record names any binary other than the one this tree would
-release.
+Both medians land inside the quoted **~10–15 ms** band. This refresh
+measures the shell, credential, and telemetry fixes in icg 0.1.72; the raw
+record names the exact environment. Re-measuring remains a release step —
+see the release-cutting runbook and
+`committed_latency_record_is_current_with_the_release_version` in
+`tests/documentation_consistency_tests.rs`.
 
 **Superseded record — kept for the scaling analysis.** Measured
 2026-09-24, icg **0.1.66** (release build, rustc 1.97.1), commit `75519a9`
@@ -111,7 +107,7 @@ shipped-set p50 moved between ~15 and ~20 ms with background load.
 
 ## Result: the ~10 ms claim is revised
 
-Warm-cache median on the reference environment is **~15–20 ms**, roughly
+Warm-cache median on the reference environment is **~10–15 ms**, roughly
 1.5–2× the documented figure, and it scales with the shipped pattern count:
 the superseded record's scenario rows rise from 1 pattern to 50 at a few hundred
 microseconds per pattern, because pattern regexes are compiled at evaluation

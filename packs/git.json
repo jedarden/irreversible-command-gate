@@ -32,13 +32,13 @@
     },
     {
       "id": "safe-git-credential-fill-captured",
-      "type": "command_regex",
-      "regex": "(?i)[A-Za-z_][A-Za-z0-9_]*=\\$\\([^\\n]*git\\s+credential\\s+fill\\b"
+      "type": "predicate",
+      "predicate_name": "git_credential_stdout_redirected"
     },
     {
       "id": "safe-git-credential-fill-redirected",
-      "type": "command_regex",
-      "regex": "(?i)\\bgit\\s+credential\\s+fill\\b[^\\n]*>"
+      "type": "predicate",
+      "predicate_name": "git_credential_stdout_redirected"
     }
   ],
   "guarded_patterns": [

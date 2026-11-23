@@ -150,6 +150,26 @@ capability.
 
 ## Source installation
 
+The automated source installer is `sudo ./install.sh --from-checkout --hook`.
+It requires Python 3 and installs the binary and policy root-owned. Use
+`--prefix`, `--config-dir`, and `--cache-dir` for a custom absolute layout;
+the cache must be separate from the protected binary, policy, and wrapper
+directories. The registered command persists the selected pack directory and
+all four runtime sinks (`ICG_DENIAL_LOG`, `ICG_TELEMETRY_PATH`,
+`ICG_HEALTH_PATH`, `ICG_STATE_PATH`) with shell quoting, including paths with
+spaces. The installer probes that exact invocation before registering it.
+Custom-layout PATH wrappers use a root-owned launcher under the config
+directory to retain those paths; the default layout keeps direct binary
+symlinks. Operator commands still need the corresponding environment
+overrides when inspecting a custom layout.
+
+Re-running with `--practice` replaces this installation's enforcing hook;
+re-running without it replaces the practice hook. Both repeated installs and
+mode switches leave one ICG hook, preserve unrelated hooks, and save the
+previous settings as `<settings>.icg-backup`. Pass the same `--settings` (or
+`--hook`) and layout options to `--uninstall` to remove that hook and its
+wrappers; denial history remains in the selected cache.
+
 This is the reproducible installation path when a prebuilt, approved binary
 is not available.
 

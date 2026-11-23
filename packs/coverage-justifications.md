@@ -66,3 +66,38 @@ identically in both engines: 18 use a global option before the subcommand
 (`git -C <path> commit …`, `git -c k=v commit …` — the anchored regex
 requires `git\s+commit`), 9 pass the message via `-F <file>`/`-F -`, 2 are
 `--amend --no-edit`, and 1 uses a short-cluster message flag (`-qm …`).
+
+## safe-git-credential-fill-redirected
+
+**Safe allowance narrowed, guarded checks unchanged.** *2026-11-22, user-approved
+review fix `irrevers-b720d7dc`.*
+
+The previous safe regex accepted any later `>` after `git credential fill`,
+including stderr-only `2>/tmp/errors` and a quoted `>` argument. Both expose
+credential stdout to the transcript. Replace that regex with the
+`git_credential_stdout_redirected` predicate, using private lexer metadata
+for actual stdout destinations and descriptor copies in source order.
+
+Bare invocation, stderr-only redirection, visible descriptor duplication and
+quoted `>` data now deny. Genuine file output and direct shell assignment
+capture remain allowed; captures explicitly redirected with `1>&2` deny.
+`tests/git_pack_tests.rs` and `tests/review_shell_regression_tests.rs` verify
+both sides, including `2>/tmp/errors 1>&2` versus `1>&2 2>/tmp/errors`, through
+the engine, check and hook. This intentionally removes unsafe exemptions;
+no guarded rule was removed, disabled or weakened.
+
+## safe-git-credential-fill-captured
+
+**Safe allowance narrowed to real stdout containment.** *2026-11-22,
+user-approved review fix `irrevers-b720d7dc`.*
+
+The prior capture regex also matched quoted argument data: bare
+`git credential fill 'TOKEN=$(git credential fill)'` could expose stdout,
+and the same text in a push option could exempt an unrelated force push.
+Both legacy credential safe-rule IDs now use the same private
+`git_credential_stdout_redirected` containment predicate. Keeping their IDs
+preserves policy identity while removing text-based exemptions. Real direct
+assignment capture and file redirection remain allowed; quoted fake capture
+and descriptor aliases leading to visible stdout/stderr deny. The git pack
+and check/hook regression tests verify these decisions without invoking git
+credential helpers or executing supplied command strings.

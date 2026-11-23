@@ -165,21 +165,21 @@ fn guarded_git_rules_fire_through_shell_dash_c_payloads() {
         );
     }
 
-    // Rewrite channel: the force-push rule still strips the flag from the
-    // command found inside the payload.
+    // A shell payload is attributed, but a rewrite cannot replace the entire
+    // invocation with its inner command and discard the surrounding shell.
     let rewrite = engine.evaluate_command(&CommandSource::Hook(
         "bash -c 'git push --force origin main'".to_string(),
     ));
     assert!(
         matches!(
             rewrite,
-            CheckResult::Rewrite {
+            CheckResult::Denied {
                 ref pack_id,
                 ref pattern_id,
                 ..
             } if pack_id == "git" && pattern_id == "git-force-push"
         ),
-        "expected git-force-push rewrite through a shell payload, got {rewrite:?}"
+        "expected actionable git-force-push denial for a shell payload, got {rewrite:?}"
     );
 
     // Allow channel: a shell name in argument position is data, and safe
@@ -198,4 +198,81 @@ fn guarded_git_rules_fire_through_shell_dash_c_payloads() {
             "safe shape should stay allowed around a shell payload: {command}"
         );
     }
+}
+
+#[test]
+fn credential_stdout_follows_redirection_descriptors_in_source_order() {
+    let engine = load_git_engine();
+    for command in [
+        "git credential fill 2>/tmp/errors",
+        ">/tmp/creds; git credential fill",
+        ">/tmp/creds\ngit credential fill",
+        "git credential fill 2>>/tmp/errors",
+        "git credential fill 2>&1",
+        "git credential fill 1>&2",
+        "git credential fill 1>&2 2>/tmp/errors",
+        "git credential fill >/tmp/creds 1>&2",
+        "git credential fill '>' /tmp/creds",
+        "git credential fill '2>/tmp/errors'",
+        "git credential fill > /dev/stdout",
+        "git credential fill >/proc/thread-self/fd/2",
+        "git credential fill >/proc/12345/fd/2",
+        "git credential fill >/dev/./stderr",
+        "git credential fill >/dev//stderr",
+        "git credential fill >/dev/null/../stderr",
+        "git credential fill 'TOKEN=$(git credential fill)'",
+        "TOKEN=$(git credential fill 1>&2)",
+        "echo TOKEN=$(git credential fill)",
+        "printf '%s\\n' TOKEN=$(git credential fill)",
+        "TOKEN=$(git credential fill 1>&2 2>/tmp/errors)",
+        "bash -c 'git credential fill 2>/tmp/errors'",
+    ] {
+        assert_credential_fill_denied(
+            engine.evaluate_command(&CommandSource::Hook(command.into())),
+            command,
+        );
+    }
+    for command in [
+        "git credential fill >/tmp/creds",
+        "git credential fill 1>/tmp/creds",
+        "git credential fill >>/tmp/creds",
+        "git credential fill 2>/tmp/errors >/tmp/creds",
+        "git credential fill 2>&1 >/tmp/creds",
+        "git credential fill >/tmp/creds 2>&1",
+        "git credential fill 2>/tmp/errors 1>&2",
+        "git credential fill 3>/tmp/creds 1>&3",
+        "git credential fill &>/tmp/creds",
+        "git credential fill >'/tmp/creds with spaces'",
+        "TOKEN=$(git credential fill 2>/tmp/errors)",
+        "FIRST=value TOKEN=$(git credential fill)",
+        "bash -c 'git credential fill >/tmp/creds'",
+    ] {
+        assert_eq!(
+            engine.evaluate_command(&CommandSource::Hook(command.into())),
+            CheckResult::Allowed,
+            "{command}"
+        );
+    }
+    // The stdout predicate is specific to credentials and cannot whitelist a
+    // different dangerous git operation merely because it writes to a file.
+    assert!(!matches!(
+        engine.evaluate_command(&CommandSource::Hook(
+            "git push --force origin main >/tmp/log".into()
+        )),
+        CheckResult::Allowed
+    ));
+}
+
+#[test]
+fn quoted_capture_text_cannot_whitelist_other_git_rules() {
+    let result = load_git_engine().evaluate_command(&CommandSource::Hook(
+        "git push --force --push-option 'TOKEN=$(git credential fill)' origin main".into(),
+    ));
+    assert!(
+        matches!(
+            result,
+            CheckResult::Rewrite { .. } | CheckResult::Denied { .. }
+        ),
+        "quoted capture text cannot exempt the git pack: {result:?}"
+    );
 }

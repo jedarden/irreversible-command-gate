@@ -84,6 +84,10 @@ enum Commands {
         /// by their dedicated engine tests.
         #[arg(long)]
         release_gate: bool,
+        /// Replay retained historical cases against this candidate before generation.
+        /// Repeat for several independently retained baseline artifacts.
+        #[arg(long, requires = "release_gate")]
+        baseline: Vec<PathBuf>,
         /// Optional path for the generated JSON suite (stdout by default)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -885,7 +889,7 @@ fn check_and_handle_anomaly(
     // Preserve the legacy per-process telemetry file for status/diagnostics.
     // The rollback decision below intentionally consumes the durable
     // per-release state store instead; the two signals must not be mixed.
-    let store = telemetry_store
+    let mut store = telemetry_store
         .lock()
         .map_err(|e| anyhow::anyhow!("Failed to lock telemetry store: {}", e))?;
     let poison_pill_config = poison_pill_config_from_telemetry(store.config());
@@ -1544,6 +1548,7 @@ fn main() -> Result<()> {
         Commands::RegressionSuite {
             manifest,
             release_gate,
+            baseline,
             output,
             override_file,
             repository,
@@ -1556,11 +1561,36 @@ fn main() -> Result<()> {
                     "--release-gate cannot be combined with override regression arguments"
                 );
             }
-            let suite = if release_gate {
+            let mut retained_cases = Vec::new();
+            for path in baseline {
+                let suite: regression::RegressionSuite = serde_json::from_slice(
+                    &fs::read(&path)
+                        .with_context(|| format!("failed to read baseline {}", path.display()))?,
+                )
+                .with_context(|| format!("invalid baseline {}", path.display()))?;
+                regression::replay_release_baseline(&manifest, &suite)?;
+                eprintln!(
+                    "Retained release baseline passed: {} ({} cases)",
+                    path.display(),
+                    suite.cases.len()
+                );
+                retained_cases.extend(suite.cases);
+            }
+            let mut suite = if release_gate {
                 generate_release_regression_suite(&manifest)?
             } else {
                 generate_regression_suite_from_manifest(&manifest)?
             };
+            for case in retained_cases {
+                if !suite.cases.contains(&case) {
+                    suite.cases.push(case);
+                }
+            }
+            if release_gate {
+                // Newly generated cases must reach their pack through real
+                // dispatch too, before becoming next release's history.
+                regression::replay_release_baseline(&manifest, &suite)?;
+            }
             match (override_file, repository, trusted_ref) {
                 (None, None, None) => {}
                 (Some(path), Some(repository), Some(trusted_ref)) => {
@@ -2612,7 +2642,7 @@ fn main() -> Result<()> {
                 auto_rollback,
             } => {
                 let telemetry_path = path.unwrap_or_else(telemetry::operational_store_path);
-                let store = telemetry::TelemetryStore::load_or_create(telemetry_path)?;
+                let mut store = telemetry::TelemetryStore::load_or_create(telemetry_path)?;
 
                 // Update configuration with provided values
                 let mut config = store.config().clone();
@@ -2641,27 +2671,10 @@ fn main() -> Result<()> {
                     config.auto_rollback_enabled = enabled;
                 }
 
-                // Create new store with updated configuration
-                let mut new_store =
-                    telemetry::TelemetryStore::with_config(store.path().to_path_buf(), config);
-
-                // Copy existing window data to new store
-                let window_records = store.window().records().to_vec();
-                let rule_metrics = store.rule_metrics().cloned().collect::<Vec<_>>();
-                let emergency_bypasses = store.emergency_bypasses().to_vec();
-                for record in window_records {
-                    new_store.record_evaluation(
-                        record.verdict,
-                        record.release_ref,
-                        record.session_id,
-                        record.harness.as_deref(),
-                    );
-                }
-                new_store.restore_rule_metrics(rule_metrics);
-                new_store.restore_emergency_bypasses(emergency_bypasses);
-
-                // Persist the updated configuration
-                new_store.persist()?;
+                // Apply configuration transactionally without replaying records
+                // with new timestamps or overwriting concurrent traffic.
+                store.set_config(config);
+                store.persist()?;
 
                 println!("✅ Telemetry configuration updated successfully.");
 

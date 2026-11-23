@@ -103,6 +103,7 @@ done
 
 BIN="$PREFIX/icg"
 PACK_DIR="$CONFIG_DIR/packs"
+WRAPPER_LAUNCHER="$CONFIG_DIR/icg-wrapper"
 
 # --------------------------------------------------------------------------
 # preflight
@@ -111,15 +112,112 @@ PACK_DIR="$CONFIG_DIR/packs"
 if [ "$DRY_RUN" = 0 ] && [ "$(id -u)" -ne 0 ]; then
   die "root is required to write $PREFIX and $CONFIG_DIR. Re-run with sudo, or pass --dry-run."
 fi
-for tool in install tar; do
+for tool in install tar python3; do
   command -v "$tool" >/dev/null || die "missing required tool: $tool"
 done
+
+# Paths become part of a persistent shell command. Quote them for /bin/sh,
+# rather than Bash's printf %q (whose $'...' escapes are not portable).
+shell_quote() { python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$1"; }
+for path in "$PREFIX" "$CONFIG_DIR" "$CACHE_DIR" ${WRAPPER_DIR:+"$WRAPPER_DIR"}; do
+  [[ "$path" = /* ]] || die "installation paths must be absolute: $path"
+done
+# The cache is agent-writable and later chowned recursively. It must never
+# contain protected policy, executable, or wrapper directories.
+python3 - "$CACHE_DIR" "$PREFIX" "$CONFIG_DIR" "$WRAPPER_DIR" <<'PY'
+import pathlib, sys
+cache = pathlib.Path(sys.argv[1]).resolve()
+for value in sys.argv[2:]:
+    if value:
+        protected = pathlib.Path(value).resolve()
+        if cache == protected or cache in protected.parents or protected in cache.parents:
+            sys.exit("cache and protected installation directories must not overlap")
+PY
+
+RUNTIME_ENV="ICG_RULE_PACK=$(shell_quote "$PACK_DIR") ICG_DENIAL_LOG=$(shell_quote "$CACHE_DIR/denials.jsonl") ICG_TELEMETRY_PATH=$(shell_quote "$CACHE_DIR/telemetry.json") ICG_HEALTH_PATH=$(shell_quote "$CACHE_DIR/health-state.json") ICG_STATE_PATH=$(shell_quote "$CACHE_DIR/session-state.json")"
+ENFORCING_COMMAND="env $RUNTIME_ENV $(shell_quote "$BIN") hook"
+HOOK_COMMAND="$ENFORCING_COMMAND"
+if [ "$PRACTICE" = 1 ]; then
+  HOOK_COMMAND="$HOOK_COMMAND --practice"
+fi
+
+# Install and uninstall share one ownership predicate. Recognize the former
+# direct binary invocations as well as this installer's persisted environment,
+# without matching an unrelated command that merely mentions "icg hook".
+edit_hook() {
+  python3 - "$SETTINGS" "$HOOK_COMMAND" "$BIN" "$UNINSTALL" <<'PY'
+import json, pathlib, shlex, sys
+settings_path, hook_command, binary, uninstall = pathlib.Path(sys.argv[1]), *sys.argv[2:]
+if uninstall == "1" and not settings_path.exists():
+    sys.exit(0)
+data = {}
+if settings_path.exists() and settings_path.stat().st_size:
+    try:
+        data = json.loads(settings_path.read_text())
+    except json.JSONDecodeError:
+        sys.exit(f"{settings_path} is not valid JSON; refusing to overwrite it")
+def owned(entry):
+    if entry.get("type") != "command":
+        return False
+    try:
+        words = shlex.split(entry.get("command", ""))
+    except ValueError:
+        return False
+    if words and words[0] == "env":
+        words.pop(0)
+        names = {"ICG_RULE_PACK", "ICG_DENIAL_LOG", "ICG_TELEMETRY_PATH",
+                 "ICG_HEALTH_PATH", "ICG_STATE_PATH", "ICG_PRACTICE"}
+        while words and "=" in words[0] and words[0].split("=", 1)[0] in names:
+            words.pop(0)
+    return words in ([binary, "hook"], [binary, "hook", "--practice"])
+hooks = data.setdefault("hooks", {})
+pre = hooks.setdefault("PreToolUse", [])
+kept = []
+for block in pre:
+    inner = block.get("hooks", [])
+    remaining = [entry for entry in inner if not owned(entry)]
+    if remaining or not inner:
+        if len(remaining) != len(inner):
+            block = dict(block, hooks=remaining)
+        kept.append(block)
+if uninstall != "1":
+    kept.append({"matcher": "Bash|Write|Edit", "hooks": [
+        {"type": "command", "command": hook_command, "timeout": 10}]})
+hooks["PreToolUse"] = kept
+backup = settings_path.with_suffix(settings_path.suffix + ".icg-backup")
+if settings_path.exists():
+    backup.write_bytes(settings_path.read_bytes())
+settings_path.parent.mkdir(parents=True, exist_ok=True)
+settings_path.write_text(json.dumps(data, indent=2) + "\n")
+print(f"  wrote {settings_path}" + (f" (previous copy at {backup})" if backup.exists() else ""))
+PY
+  if [ -n "${SUDO_USER:-}" ]; then
+    chown "$SUDO_USER" "$SETTINGS" "$SETTINGS.icg-backup" 2>/dev/null || true
+  fi
+}
+if [ "$WRITE_HOOK" = 1 ] && [ -z "$SETTINGS" ]; then
+  TARGET_USER="${SUDO_USER:-$(id -un)}"
+  TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+  SETTINGS="$TARGET_HOME/.claude/settings.json"
+fi
 
 # --------------------------------------------------------------------------
 # uninstall
 # --------------------------------------------------------------------------
 if [ "$UNINSTALL" = 1 ]; then
   info "Removing icg"
+  if [ "$WRITE_HOOK" = 1 ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      info "Would remove this installation's hook from $SETTINGS"
+    else
+      edit_hook
+    fi
+  fi
+  if [ -n "$WRAPPER_DIR" ] && [ -d "$WRAPPER_DIR" ]; then
+    while IFS= read -r -d '' link; do
+      run rm -f "$link"
+    done < <(find "$WRAPPER_DIR" -maxdepth 1 -type l -lname "$WRAPPER_LAUNCHER" -print0)
+  fi
   if [ -n "$WRAPPER_DIR" ] && [ -x "$BIN" ]; then
     # --force is required: without it `icg install --uninstall` prompts on
     # stdin, reads EOF in a script, prints "Uninstall cancelled" and exits 0.
@@ -133,16 +231,23 @@ if [ "$UNINSTALL" = 1 ]; then
     fi
   fi
   run rm -f "$BIN"
+  run rm -f "$WRAPPER_LAUNCHER"
   run rm -rf "$PACK_DIR" "$CONFIG_DIR/packs.previous"
   warn "Left in place, in case they are still wanted:"
   warn "  $CONFIG_DIR/trust-pointer.json, $CONFIG_DIR/*.json, $CACHE_DIR (telemetry and denial history)"
-  warn "  the PreToolUse hook entry in your settings file -- remove it by hand"
+  if [ "$WRITE_HOOK" = 0 ]; then
+    warn "  the PreToolUse hook entry (pass --hook or --settings to remove this installation's entry)"
+  fi
   ok "removed"
   exit 0
 fi
 
 TMP=""
-cleanup() { [ -n "$TMP" ] && [ "$KEEP_TMP" = 0 ] && rm -rf "$TMP"; }
+cleanup() {
+  if [ -n "$TMP" ] && [ "$KEEP_TMP" = 0 ]; then
+    rm -rf "$TMP"
+  fi
+}
 trap cleanup EXIT
 
 # --------------------------------------------------------------------------
@@ -242,6 +347,42 @@ if [ -n "$WRAPPER_DIR" ]; then
   info "Installing PATH-wrapper symlinks to $WRAPPER_DIR"
   run install -d -o root -g root -m 0755 "$WRAPPER_DIR"
   run "$BIN" install --dir "$WRAPPER_DIR" --pack "$PACK_DIR" --force
+  # Native symlinks only remember the binary, not --pack or the cache. Keep
+  # the default layout's links, and persist custom layouts in a protected
+  # launcher that dispatches the shadowed basename through `icg wrapper`.
+  if [ "$CONFIG_DIR" != /etc/icg ] || [ "$CACHE_DIR" != /var/cache/icg ]; then
+    if [ "$DRY_RUN" = 0 ]; then
+      launcher_tmp="$(mktemp)"
+      printf '#!/bin/sh\n# Managed by icg install.sh\nwrapper_dir=%s\n' "$(shell_quote "$WRAPPER_DIR")" > "$launcher_tmp"
+      cat >> "$launcher_tmp" <<'SH'
+# The native wrapper skips links to its own binary. These links target this
+# launcher, so remove this directory before locating the real executable.
+remaining=$PATH
+filtered_path=""
+separator=""
+while :; do
+  case "$remaining" in
+    *:*) entry=${remaining%%:*}; remaining=${remaining#*:}; last=0 ;;
+    *) entry=$remaining; last=1 ;;
+  esac
+  if [ "$entry" != "$wrapper_dir" ] && ! [ "${entry:-.}" -ef "$wrapper_dir" ]; then
+    filtered_path="$filtered_path$separator$entry"
+    separator=:
+  fi
+  [ "$last" = 0 ] || break
+done
+export PATH="$filtered_path"
+SH
+      printf 'exec env %s %s wrapper "${0##*/}" "$@"\n' \
+        "$RUNTIME_ENV" "$(shell_quote "$BIN")" >> "$launcher_tmp"
+      install -o root -g root -m 0755 "$launcher_tmp" "$WRAPPER_LAUNCHER"
+      rm -f "$launcher_tmp"
+      while IFS= read -r -d '' link; do
+        ln -sfn "$WRAPPER_LAUNCHER" "$link"
+      done < <(find "$WRAPPER_DIR" -maxdepth 1 -type l \
+        \( -lname "$BIN" -o -lname "$(readlink -f "$BIN")" \) -print0)
+    fi
+  fi
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -275,7 +416,7 @@ fi
 # agent can actually write it rather than trusting the chown.
 if [ "$AGENT_USER" != "root" ]; then
   if runuser -u "$AGENT_USER" -- test -w "$CACHE_DIR" 2>/dev/null \
-     || su -s /bin/sh -c "test -w '$CACHE_DIR'" "$AGENT_USER" 2>/dev/null; then
+     || su -s /bin/sh -c "test -w $(shell_quote "$CACHE_DIR")" "$AGENT_USER" 2>/dev/null; then
     ok "$AGENT_USER can write $CACHE_DIR (denial history will be recorded)"
   else
     warn "$AGENT_USER cannot write $CACHE_DIR -- denials will not be recorded."
@@ -286,18 +427,35 @@ fi
 
 # Live self-test through the hook, which is the path the harness uses. A
 # static inventory cannot tell you the guard will actually block; this can.
-probe_hook() { # probe_hook <command-json> -> decision
+probe_hook() { # probe_hook <command-json> [invocation] -> decision
   printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$1" \
-    | ICG_RULE_PACK="$PACK_DIR" "$BIN" hook 2>/dev/null
+    | /bin/sh -c "${2:-$HOOK_COMMAND}" 2>/dev/null
 }
 
-DENY_PROBE="$(probe_hook '"bao kv destroy secret/icg-install-selftest"')"
+DENY_PROBE="$(probe_hook '"bao kv destroy secret/icg-install-selftest"' "$ENFORCING_COMMAND")"
 case "$DENY_PROBE" in
   *'"permissionDecision":"deny"'*) ok "a destructive command is denied through the hook" ;;
   *) die "SELF-TEST FAILED: the hook did not deny a known-destructive command.
        response: ${DENY_PROBE:-<empty>}
        The guard is installed but not enforcing. Do not rely on it." ;;
 esac
+
+# Probe the exact serialized invocation that will be registered, including
+# practice mode and every selected path. Capability alone is insufficient.
+REGISTERED_PROBE="$(probe_hook '"bao kv destroy secret/icg-install-selftest"')"
+if [ "$PRACTICE" = 1 ]; then
+  case "$REGISTERED_PROBE" in
+    *'"permissionDecision":"allow"'*'ICG PRACTICE MODE ACTIVE'*) ;;
+    *'ICG PRACTICE MODE ACTIVE'*'"permissionDecision":"allow"'*) ;;
+    *) die "SELF-TEST FAILED: registered practice invocation did not allow with its practice banner" ;;
+  esac
+else
+  case "$REGISTERED_PROBE" in
+    *'"permissionDecision":"deny"'*) ;;
+    *) die "SELF-TEST FAILED: registered enforcing invocation did not deny" ;;
+  esac
+fi
+ok "the exact registered invocation behaves as configured"
 
 ALLOW_PROBE="$(probe_hook '"git status"')"
 case "$ALLOW_PROBE" in
@@ -326,53 +484,11 @@ fi
 # --------------------------------------------------------------------------
 # hook registration
 # --------------------------------------------------------------------------
-if [ "$PRACTICE" = 1 ]; then
-  HOOK_COMMAND="$BIN hook --practice"
-else
-  HOOK_COMMAND="$BIN hook"
-fi
-HOOK_JSON='{"matcher":"Bash|Write|Edit","hooks":[{"type":"command","command":"'"$HOOK_COMMAND"'","timeout":10}]}'
+HOOK_JSON="$(python3 -c 'import json,sys; print(json.dumps({"matcher":"Bash|Write|Edit","hooks":[{"type":"command","command":sys.argv[1],"timeout":10}]}))' "$HOOK_COMMAND")"
 
 if [ "$WRITE_HOOK" = 1 ]; then
-  if [ -z "$SETTINGS" ]; then
-    TARGET_USER="${SUDO_USER:-$(id -un)}"
-    TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
-    SETTINGS="$TARGET_HOME/.claude/settings.json"
-  fi
-  command -v python3 >/dev/null || die "--hook needs python3 to edit $SETTINGS safely"
   info "Registering the PreToolUse hook in $SETTINGS"
-  python3 - "$SETTINGS" "$HOOK_COMMAND" <<'PY'
-import json, os, sys, pathlib
-settings_path, hook_command = pathlib.Path(sys.argv[1]), sys.argv[2]
-settings_path.parent.mkdir(parents=True, exist_ok=True)
-data = {}
-if settings_path.exists() and settings_path.stat().st_size:
-    try:
-        data = json.loads(settings_path.read_text())
-    except json.JSONDecodeError:
-        sys.exit(f"{settings_path} is not valid JSON; refusing to overwrite it")
-entry = {"type": "command", "command": hook_command, "timeout": 10}
-hooks = data.setdefault("hooks", {})
-pre = hooks.setdefault("PreToolUse", [])
-for block in pre:
-    if block.get("matcher") == "Bash|Write|Edit":
-        inner = block.setdefault("hooks", [])
-        if any(h.get("command") == entry["command"] for h in inner):
-            print("  already registered; left unchanged")
-            break
-        inner.append(entry)
-        break
-else:
-    pre.append({"matcher": "Bash|Write|Edit", "hooks": [entry]})
-backup = settings_path.with_suffix(settings_path.suffix + ".icg-backup")
-if settings_path.exists():
-    backup.write_text(settings_path.read_text())
-settings_path.write_text(json.dumps(data, indent=2) + "\n")
-print(f"  wrote {settings_path}" + (f" (previous copy at {backup})" if backup.exists() else ""))
-PY
-  if [ -n "${SUDO_USER:-}" ]; then
-    chown "$SUDO_USER" "$SETTINGS" "$SETTINGS.icg-backup" 2>/dev/null || true
-  fi
+  edit_hook
   if [ "$PRACTICE" = 1 ]; then
     ok "hook registered in PRACTICE mode -- it will block NOTHING"
     warn "This is not enforcement. Collect data, then re-run without --practice:"

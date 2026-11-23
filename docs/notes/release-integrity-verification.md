@@ -13,20 +13,35 @@ be nerfed without anyone noticing.
 Two automated checks, both run by the `icg-ci` release pipeline, both
 **fail the build** (not just warn) on regression:
 
-- **Fixed regression suite.** Every enabled `guarded_pattern` in every rule pack
-  has a paired test case — a real example command that must come back
-  `deny`. The release candidate runs the full suite; if anything
-  previously caught is no longer caught, the release doesn't get built.
+- **Fixed regression suite.** Every enabled destructive regex deny rule
+  has a paired test case (predicates and rewrites have dedicated tests) — a real example command that must come back
+  `deny`. The release candidate replays retained historical cases through the actual
+  engine before generating any new cases; if anything previously caught is
+  no longer denied by its original rule, the release does not get built.
+  `icg regression-suite packs --release-gate --baseline <suite.json>` performs
+  that replay and retains historical cases in its output. CI supplies both
+  `tests/regression/release-baseline.json` and the previous release's
+  `icg-regression-suite.json` asset. For the first release carrying that
+  asset, CI bootstraps from the previous immutable tag's packs, verified
+  against its published pack manifest; it never derives the historical
+  expectation from candidate rule data.
   This is the core mechanism: it doesn't depend on anyone noticing a
   diff, it's a pass/fail gate on actual behavior.
 - **Structured coverage-diff.** Diff the new rule-pack manifest against
   the last release's, mechanically, at the data level: which
   `guarded_pattern` IDs were removed, which guarded patterns were newly
   disabled, which `guarded_pattern` regexes got *narrower* (especially those where `destructive: true`), and which `safe_pattern` regexes got *wider*. Any of these
-  four changes silently reduce coverage without necessarily failing the
+  changes can silently reduce coverage without necessarily failing the
   regression suite (a narrowed regex can still pass every existing test
   case while missing new variants the tests don't happen to cover) — so
   this check exists specifically to catch what the behavioral suite can't.
+  New safe patterns, any changed safe or guarded check (including predicate
+  data), changed redirect channel/rewrite, destructive flag, pack dispatch,
+  content scope, and guarded-rule order also require review. Structural
+  comparison cannot prove regex language inclusion, so uncertain changes
+  are conservatively flagged rather than guessed safe. Modular directory
+  inputs preserve each pack's dispatch and safe-pattern scope; CI compares
+  those directories instead of flattened compatibility artifacts.
   Any hit here blocks the release pending explicit justification, not an
   automatic fail — additions and genuine deprecations are legitimate,
   silent narrowing isn't.
@@ -36,18 +51,24 @@ Two automated checks, both run by the `icg-ci` release pipeline, both
 The coverage-diff command emits the versioned Markdown format
 `coverage-diff/v1` for the Layer 2 reviewer. The header contains the previous
 and current manifest paths, a `status` field, and a required `justification`
-field. Each of the four sections is always present, even when it contains
+field. Each of the five sections is always present, even when it contains
 `None`:
 
 - `Removed guarded_patterns` lists the pattern ID, its previous check value,
   and `current: <removed>`.
 - `Disabled guarded_patterns` lists each pattern whose `enabled` flag changed
   from `true` to `false`, with `previous: true` and `current: false`.
-- `Widened safe_patterns` lists the pattern ID plus `previous` and `current`
-  check values.
+- `Widened safe_patterns` lists added or changed safe patterns with
+  `previous` and `current` check values; changes require review even when
+  their direction is uncertain.
 - `Narrowed guarded_patterns (destructive: true)` lists the pattern ID plus
   `previous` and `current` check values. Only guarded patterns marked
-  `destructive: true` in both manifests are included in this section.
+  `destructive: true` in the previous manifest are included in this section.
+  Every changed check is conservatively reported here.
+- `Other policy changes requiring review` records exact JSON before/after
+  behavior for check/predicate data, redirect channel or rewrite, destructive
+  flag, dispatch, content scope, and guarded order changes. Added guarded
+  rules at the end and removed safe rules are ordinary strengthening.
 
 When any regression is present, the report's `justification` field must be
 populated with a non-blank release-approval rationale using
@@ -82,8 +103,9 @@ The reviewer performs these checks, in order:
    exact candidate commit, that `format: coverage-diff/v1` is present, and
    that the report's previous/current manifests are the releases being
    compared. A missing, stale, or unbound report is a review failure.
-2. **Read all four sections.** Check `Removed guarded_patterns`, `Disabled
-   guarded_patterns`, `Widened safe_patterns`, and `Narrowed guarded_patterns (destructive: true)`,
+2. **Read all five sections.** Check `Removed guarded_patterns`, `Disabled
+   guarded_patterns`, `Widened safe_patterns`, `Narrowed guarded_patterns (destructive: true)`, and
+   `Other policy changes requiring review`,
    including every `pattern_id` and its `previous`/`current` values. A clean
    report must say `status: no_regressions` and show `None` in each section.
 3. **Resolve every finding.** If the report says

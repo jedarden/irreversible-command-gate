@@ -117,3 +117,40 @@ pass; the full suite passes (734 tests, 0 failed, 0 ignored); a differential
 harness comparing the pre-change lexer against this one over 36 `$(`-free
 inputs (heredocs, herestrings, escapes, separators, prefix stripping,
 unterminated quotes) produced identical segmentation on every one.
+
+## Review corrections (2026-11-22)
+
+Ordinary unquoted subshell parentheses now delimit commands at top level as
+well as inside substitutions. `(bao kv destroy secret/test)` dispatches the
+`bao` command; quoted parentheses remain argument data.
+
+Heredoc delimiter quote removal now records whether expansion is enabled.
+Quoted, partially quoted and backslash-quoted delimiters keep bodies literal.
+An unquoted delimiter, including `<<-EOF`, inspects `$()` substitutions in
+its body. Quotes in body prose are literal; quotes inside the substitution
+have their ordinary shell meaning. Body prose itself is never dispatched.
+Backtick handling remains deferred, and this remains a small lexer.
+
+Direct `TOKEN=$(git credential fill ...)` captures are now attributed to git
+with a captured-stdout destination. This necessary credential-only exception
+allows true capture while denying an explicit `1>&2` that exposes the value.
+The previously documented general captured-assignment dispatch gap remains
+for other commands. Credential output redirection tracks descriptor copies
+in order: `2>/tmp/errors` alone denies, `2>/tmp/errors 1>&2` contains stdout,
+and `1>&2 2>/tmp/errors` still denies. Quoted `>` is argument data. The git
+pack's redirected-output safe pattern is a predicate over lexer metadata;
+no guarded regex was widened and no new guarded rule was added.
+
+Both legacy credential safe-rule IDs share that containment predicate;
+quoted text resembling `TOKEN=$(git credential fill)` cannot grant an
+exemption. Output-handle paths are normalized lexically (no filesystem or
+symlink lookup), including dot/repeated-slash aliases under `/dev` and file
+descriptors under `/proc/self`, `/proc/thread-self` or numeric PID paths.
+
+Assignment capture also requires assignment position: `echo TOKEN=$(git
+credential fill)` and `printf '%s\n' TOKEN=$(git credential fill)` deny,
+since those commands print the substituted value. ANSI-C quoted heredoc
+delimiters perform bounded quote removal, including common numeric escapes,
+so `$'EOF'` bodies stay literal and commands following the terminator remain
+visible. Existing noncredential regex consumers retain redirection text;
+credential exemptions use descriptor metadata instead of that text.
