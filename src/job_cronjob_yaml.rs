@@ -38,7 +38,7 @@ pub const BLOCKED_REASON: &str = "kind: Job / kind: CronJob manifests are blocke
     pruned and hold resource reservations indefinitely. Instead of the Job/CronJob, write a \
     Deployment with an internal scheduling loop for recurring work, or an Argo WorkflowTemplate \
     for genuinely one-shot work; Argo WorkflowTemplates live in the declarative-config \
-    repository under k8s/iad-ci/argo-workflows/.";
+    repository under k8s/ardenone-cluster/ci/ (the ardenone-cluster ci lane).";
 
 /// Pack attribution for the denial the engine emits when this guard trips.
 ///

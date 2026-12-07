@@ -76,8 +76,10 @@ classes:
   `rollout` subcommands, flag-before-verb order, `sudo` and environment
   prefixes, absolute path, `&&`-chain position, downstream pipe, and a
   mutating verb inside a longer command. Both hooks must deny.
-- **shared-allow (18)** — read-only verbs, `rollout status|history`, both
-  Argo Workflow create carve-outs (`argo-workflows`, `iad-ci`), `exec`/`cp`
+- **shared-allow (18)** — read-only verbs, `rollout status|history`, the
+  Argo Workflow create carve-out (`argo-workflows`; the `iad-ci` alternative
+  was dropped 2026-12-07 when that cluster retired — irrevers-8ad5b1f7),
+  `exec`/`cp`
   /`port-forward`, `auth can-i`, a lookalike label value
   (`app=delete-me`), a mention in `echo`, and a read-only `sh -c` payload.
   Both hooks must allow.

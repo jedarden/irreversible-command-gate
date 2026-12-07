@@ -1050,8 +1050,9 @@ mod tests {
 
     /// Joint pin between the icg-ci packager and this updater: the two halves
     /// must agree that release archives carry ROOT-LEVEL JSON manifests only.
-    /// The CI packager (declarative-config k8s/iad-ci/argo-workflows/
-    /// icg-ci-workflowtemplate.yml) is the producer, this module's
+    /// The CI packager (the icg-ci WorkflowTemplate in jedarden/
+    /// declarative-config, porting to the ardenone-cluster ci lane under
+    /// declarat-33d4f455) is the producer, this module's
     /// extract_and_validate_pack_archive is the consumer; neither may drift.
     #[test]
     fn pack_archive_layout_matches_the_ci_packaging_contract() -> Result<()> {

@@ -18,7 +18,7 @@
     {
       "id": "safe-kubectl-argo-workflow-create",
       "type": "command_regex",
-      "regex": "(?i)^kubectl[^\\n;|&]{0,200}?\\screate\\b[^\\n;|&]{0,200}?\\b(?:argo-workflows|iad-ci)\\b"
+      "regex": "(?i)^kubectl[^\\n;|&]{0,200}?\\screate\\b[^\\n;|&]{0,200}?\\bargo-workflows\\b"
     }
   ],
   "guarded_patterns": [

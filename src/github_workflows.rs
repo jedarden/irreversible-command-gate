@@ -53,9 +53,11 @@ pub const PROTECTED_REASON: &str = "Writes to .github/workflows/ are blocked: wo
     definitions grant arbitrary CI privileges, so an automated write/edit must not \
     modify them. Do not re-attempt this write. Route the change through the reviewed \
     channel instead: a human maintainer makes workflow changes in a reviewed pull \
-    request, and CI pipelines run on Argo Workflows in the iad-ci cluster with their \
-    templates in the declarative-config repository (k8s/iad-ci/argo-workflows/), so \
-    propose the change there rather than writing the file directly.";
+    request, and CI pipelines run on Argo Workflows on the ardenone-cluster ci lane \
+    (namespace ci), with their templates and push triggers in the declarative-config \
+    repository (k8s/ardenone-cluster/ci/ for the WorkflowTemplates, \
+    argo-events/ci-generic-sensor.yml for the triggers), so propose the change there \
+    rather than writing the file directly.";
 
 /// Path fixtures that must trip the guard, shared by this module's tests and
 /// the hook-level integration tests

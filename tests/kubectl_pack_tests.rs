@@ -131,10 +131,23 @@ fn create_is_denied_except_argo_workflow_submission() {
         "kubectl create secret generic app --from-literal=k=v",
         "kubectl-create-outside-argo",
     );
+    // The retired iad-ci cluster (irrevers-8ad5b1f7) left the carve-out with
+    // one namespace: argo-workflows. The new CI lane namespace `ci` is NOT a
+    // carve-out -- ardenone-cluster has no agent write path at all (the
+    // credential-free proxy is read-only), and manual CI submission goes
+    // through the forgejo-webhook /ci-run endpoint, not kubectl create.
+    assert_denied(
+        &engine,
+        "kubectl --server=http://traefik-ardenone-cluster:8001 create -f wf.yaml -n ci",
+        "kubectl-create-outside-argo",
+    );
 
     for command in [
         "kubectl --kubeconfig=/home/coding/.kube/iad-ci.kubeconfig create -f wf.yaml -n argo-workflows",
         "kubectl --kubeconfig=/home/coding/.kube/iad-ci.kubeconfig create -f - -n argo-workflows",
+        // ardenone-cluster equivalents: the credential-free read-only proxy
+        // endpoint in front of the lane's home cluster
+        "kubectl --server=http://traefik-ardenone-cluster:8001 create -f wf.yaml -n argo-workflows",
     ] {
         assert_allowed(&engine, command);
     }

@@ -54,7 +54,7 @@ front-end only:
 |---|---|---|
 | `kubectl-delete` | Critical | `delete` — irreversible for data-bearing objects |
 | `kubectl-mutating-verb` | High | `apply`, `patch`, `edit`, `replace`, `set`, `annotate`, `label`, `scale`, `autoscale`, `cordon`, `uncordon`, `drain`, `taint`, `evict`, `rollout restart/undo/pause/resume` — org-rule-guard's set — plus `expose` and `run` |
-| `kubectl-create-outside-argo` | High | `create`, except Argo Workflow submission to `argo-workflows`/`iad-ci` (a safe pattern) |
+| `kubectl-create-outside-argo` | High | `create`, except Argo Workflow submission to `argo-workflows` (a safe pattern; the `iad-ci` alternative was dropped 2026-12-07 when that cluster retired — irrevers-8ad5b1f7) |
 
 Safe patterns keep read-only verbs, `rollout status|history` and Argo
 Workflow creation allowed. A verb counts only in verb position: after
