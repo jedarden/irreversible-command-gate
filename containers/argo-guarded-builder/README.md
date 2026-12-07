@@ -1,5 +1,19 @@
 # Argo Workflow Guarded Builder
 
+> **CI host change (2026-12-07):** iad-ci, which ran `icg-ci` and
+> `icg-guarded-builder`, is retired (unschedulable since 2026-11-30, hard stop
+> 2026-12-08 17:00 CT); nothing should depend on it. CI moves to the Argo
+> Workflows `ci` lane on ardenone-cluster (namespace `ci`; shared templates
+> vendored under `declarative-config/k8s/ardenone-cluster/ci/`; triggers via
+> `argo-events/ci-generic-sensor.yml` and the Forgejo webhook
+> `https://webhooks-ardenone-cluster.ardenone.com/ci-push`; read-only status
+> `kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`).
+> Per `declarative-config/docs/spot-exit/ci-move-list.md` rows 29 and 35 these
+> templates are **NEEDS-PORT on ardenone-cluster**, tracked by
+> `declarat-33d4f455`. Until ported, the definitions below still live at the
+> iad-ci path, but the `--kubeconfig .../iad-ci.kubeconfig` commands target a
+> retired cluster and must not be used; there is no agent write path to the new lane.
+
 This directory contains the Dockerfile and configuration for building an Argo Workflow executor image with irreversible-command-gate (icg) PATH-wrapper protection.
 
 ## Purpose
